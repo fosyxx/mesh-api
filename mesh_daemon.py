@@ -23,6 +23,7 @@
     MESH_PORT                  — порт HTTP API (по умолчанию 8000)
     MESH_BIND_HOST             — адрес прослушивания (по умолчанию 0.0.0.0)
     MESH_HTTP                  — 0: не поднимать HTTP API (данные только в файлах кэша)
+    MESH_PORT_STRICT           — 1: при занятом порте не искать запасной, а завершиться
     MESH_TZ                    — часовой пояс расписания (по умолчанию Europe/Moscow)
     MESH_HOMEWORK_INTERVAL_MIN — интервал ДЗ в минутах (по умолчанию 60)
     MESH_LESSONS_HOUR          — час обновления расписания (по умолчанию 6)
@@ -80,11 +81,17 @@ except ValueError:
         f"Неверный порт MESH_PORT={_port_raw!r}: ожидается число, например MESH_PORT=8000"
     ) from None
 BIND_HOST = os.getenv("MESH_BIND_HOST", "0.0.0.0")
+HTTP_PORT = PORT  # реальный порт HTTP API: при занятом PORT демон берёт запасной
 # MESH_HTTP=0 — не поднимать HTTP API вообще (если бот читает файлы кэша, порт не нужен)
 HTTP_ENABLED = (os.getenv("MESH_HTTP", "1") or "1").strip().lower() not in {
     "0", "false", "no", "off",
 }
+# MESH_PORT_STRICT=1 — если порт занят, не искать запасной, а завершиться с ошибкой
+PORT_STRICT = (os.getenv("MESH_PORT_STRICT", "0") or "0").strip().lower() in {
+    "1", "true", "yes", "on",
+}
 SESSION_FILE = Path(os.getenv("MESH_SESSION_FILE", str(Path.home() / ".mesh_session.json")))
+LOCK_FILE = SESSION_FILE.with_name(SESSION_FILE.name + ".lock")
 TIMEZONE = os.getenv("MESH_TZ", "Europe/Moscow")
 REQUEST_TIMEOUT = float(os.getenv("MESH_REQUEST_TIMEOUT", "30"))
 
@@ -376,15 +383,26 @@ async def _fetch(
         except Exception as exc:
             if _is_auth_error(exc) and not switched:
                 other = "env" if _client_source == "session" else "session"
-                other_token, _ = _tokens_from(other)
-                if other_token and other_token != client.aupd_token:
-                    log.warning(
-                        "%s: токен из %s отклонён, пробую токен из %s",
-                        name, _SOURCE_NAMES[_client_source], _SOURCE_NAMES[other],
-                    )
-                    await _reset_client()
-                    client = await _get_client(other)
-                    switched = True
+                # сначала тот же источник (файл сессии мог обновить `mesh_client.py refresh`),
+                # потом второй
+                for candidate in (_client_source, other):
+                    candidate_token, _ = _tokens_from(candidate)
+                    if candidate_token and candidate_token != client.aupd_token:
+                        if candidate == _client_source:
+                            log.warning(
+                                "%s: токен отклонён, но %s изменились — перечитываю токены",
+                                name, _SOURCE_NAMES[candidate],
+                            )
+                        else:
+                            log.warning(
+                                "%s: токен из %s отклонён, пробую токен из %s",
+                                name, _SOURCE_NAMES[_client_source], _SOURCE_NAMES[candidate],
+                            )
+                        await _reset_client()
+                        client = await _get_client(candidate)
+                        switched = True
+                        break
+                if switched:
                     continue
             if is_proxy_config_error(exc) or _is_auth_error(exc):
                 # 407 / кривой адрес прокси / отказ токена: повтор ничего не изменит, а серия
@@ -525,6 +543,7 @@ async def status() -> dict[str, Any]:
         "last_update": {k: (v.isoformat() if v else None) for k, v in _last.items()},
         "cache_files": [p.name for p in CACHE_DIR.iterdir() if p.is_file()],
         "cache_dir": str(CACHE_DIR),
+        "http_port": HTTP_PORT,
         # не None — токен не принят, запросы к МЭШ приостановлены до этого времени
         "auth_blocked_until": (
             _auth_block["until"].isoformat() if _auth_block["until"] else None
@@ -687,23 +706,69 @@ def _is_mesh_daemon(port: int) -> bool:
     return isinstance(data, dict) and "last_update" in data and "cache_dir" in data
 
 
-def _explain_busy_port(host: str, port: int, problem: str) -> str:
-    """Понятное объяснение, почему не удалось занять порт, и что с этим делать."""
-    free = _free_port(host, avoid=(port,))
+def _busy_reason(port: int, problem: str) -> str:
+    """Почему порт не удалось занять (кто его держит)."""
     if problem == "denied":
-        reason = f"Нет прав слушать порт {port} (порты ниже 1024 — только для root)"
-    elif _is_mesh_daemon(port):
-        reason = (
-            f"Порт {port} уже занят другим запуском демона МЭШ — остановите его "
-            "(pkill -f mesh_daemon.py или systemctl stop mesh)"
+        return f"Нет прав слушать порт {port} (порты ниже 1024 — только для root)"
+    if _is_mesh_daemon(port):
+        return f"Порт {port} занят другим демоном МЭШ"
+    owner = _port_owner(port)
+    return f"Порт {port} занят " + (f"процессом {owner}" if owner else "другим процессом")
+
+
+# ---------- защита от второго экземпляра ----------
+_lock_handle = None
+
+
+def _lock_note() -> str:
+    return f"pid {os.getpid()}, порт {HTTP_PORT if HTTP_ENABLED else 'нет'}"
+
+
+def _acquire_single_instance() -> None:
+    """Не даём запустить второй демон с той же сессией.
+
+    refresh-токен одноразовый: два демона наперебой обновляют его и ломают друг другу вход.
+    Замок (flock) снимается сам, когда процесс завершается, — «залипших» замков не бывает.
+    """
+    global _lock_handle
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        return
+    try:
+        LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(LOCK_FILE, "a+", encoding="utf-8")
+    except OSError as exc:
+        log.warning("Не удалось создать файл замка %s (%s) — защита от второго запуска отключена",
+                    LOCK_FILE, exc)
+        return
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.seek(0)
+        info = handle.read().strip() or "pid неизвестен"
+        handle.close()
+        pid = "".join(ch for ch in info.split(",")[0] if ch.isdigit())
+        log.error(
+            "Демон МЭШ уже запущен (%s). Второй экземпляр с той же сессией не нужен: "
+            "они мешали бы друг другу (refresh-токен одноразовый). Остановите прежний: %s",
+            info, f"kill {pid}" if pid else "pkill -f mesh_daemon.py",
         )
-    else:
-        owner = _port_owner(port)
-        reason = f"Порт {port} занят " + (f"процессом {owner}" if owner else "другим процессом")
-    return (
-        f"{reason}. Свободный порт: MESH_PORT={free} (пропишите в .env). "
-        "Если HTTP API не нужен (бот читает файлы кэша) — MESH_HTTP=0"
-    )
+        raise SystemExit(1)
+    _lock_handle = handle  # держим открытым до конца процесса
+    _write_lock_note()
+
+
+def _write_lock_note() -> None:
+    if _lock_handle is None:
+        return
+    try:
+        _lock_handle.seek(0)
+        _lock_handle.truncate()
+        _lock_handle.write(_lock_note() + "\n")
+        _lock_handle.flush()
+    except OSError:
+        pass
 
 
 async def main() -> None:
@@ -715,17 +780,34 @@ async def main() -> None:
         )
         raise SystemExit(1)
 
+    global HTTP_PORT
+    _acquire_single_instance()
     _load_meta()
-    log.info(
-        "Демон МЭШ запущен. Кэш: %s, %s, часовой пояс: %s, файл сессии: %s",
-        CACHE_DIR, f"порт: {PORT}" if HTTP_ENABLED else "HTTP API выключен", TIMEZONE, SESSION_FILE,
-    )
 
     if HTTP_ENABLED:
         problem = _port_error(BIND_HOST, PORT)
         if problem:
-            log.error(_explain_busy_port(BIND_HOST, PORT, problem))
-            raise SystemExit(1)
+            reason = _busy_reason(PORT, problem)
+            if PORT_STRICT:
+                log.error(
+                    "%s. Укажите другой порт: MESH_PORT=%d (или MESH_HTTP=0, если HTTP API не "
+                    "нужен). Запасной порт не ищу, потому что задан MESH_PORT_STRICT=1",
+                    reason, _free_port(BIND_HOST, avoid=(PORT,)),
+                )
+                raise SystemExit(1)
+            HTTP_PORT = _free_port(BIND_HOST, avoid=(PORT,))
+            log.warning(
+                "%s. Сбор данных от этого не зависит — HTTP API поднимаю на свободном порту %d. "
+                "Чтобы закрепить, впишите MESH_PORT=%d в .env и укажите этот порт там, где бот "
+                "обращается к API (если бот читает файлы кэша — можно MESH_HTTP=0).",
+                reason, HTTP_PORT, HTTP_PORT,
+            )
+    _write_lock_note()
+    log.info(
+        "Демон МЭШ запущен. Кэш: %s, %s, часовой пояс: %s, файл сессии: %s",
+        CACHE_DIR, f"порт: {HTTP_PORT}" if HTTP_ENABLED else "HTTP API выключен", TIMEZONE,
+        SESSION_FILE,
+    )
 
     if STARTUP_CHECK:
         await _startup_check()
@@ -737,11 +819,11 @@ async def main() -> None:
     if HTTP_ENABLED:
         import uvicorn
 
-        config = uvicorn.Config(app, host=BIND_HOST, port=PORT, log_level="warning")
+        config = uvicorn.Config(app, host=BIND_HOST, port=HTTP_PORT, log_level="warning")
         server = uvicorn.Server(config)
         server_task = asyncio.create_task(server.serve())
         await asyncio.sleep(0.3)
-        log.info("HTTP API слушает %s:%d (/health, /status, /all)", BIND_HOST, PORT)
+        log.info("HTTP API слушает %s:%d (/health, /status, /all)", BIND_HOST, HTTP_PORT)
     else:
         log.info("HTTP API отключён (MESH_HTTP=0): данные лежат в файлах кэша %s", CACHE_DIR)
 

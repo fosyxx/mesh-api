@@ -1384,11 +1384,38 @@ def _is_mesh_daemon(port: int) -> bool:
     return isinstance(data, dict) and "last_update" in data and "cache_dir" in data
 
 
+def _daemon_lock_info() -> str | None:
+    """Строка из замка работающего демона («pid N, порт P») или None, если демон не запущен."""
+    try:
+        import fcntl
+    except ImportError:  # Windows
+        return None
+    session = Path(os.getenv("MESH_SESSION_FILE", str(Path.home() / ".mesh_session.json")))
+    lock = session.with_name(session.name + ".lock")
+    if not lock.exists():
+        return None
+    try:
+        handle = open(lock, "a+", encoding="utf-8")
+    except OSError:
+        return None
+    with handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:  # замок держит работающий демон
+            handle.seek(0)
+            return handle.read().strip() or "pid неизвестен"
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    return None
+
+
 def check_port(doc: Doctor) -> None:
-    """Порт HTTP API демона: свободен ли он и кто его занял (вызывается после загрузки .env)."""
+    """Порт HTTP API демона: свободен ли он, кто его занял, запущен ли уже демон."""
     doc.section("Порт HTTP API демона")
+    running = _daemon_lock_info()
     if (os.getenv("MESH_HTTP") or "1").strip().lower() in {"0", "false", "no", "off"}:
         doc.info("HTTP API отключён (MESH_HTTP=0) — порт демону не нужен")
+        if running:
+            doc.info(f"Демон МЭШ уже запущен ({running})")
         return
     raw = (os.getenv("MESH_PORT") or os.getenv("PORT") or "8000").strip()
     host = os.getenv("MESH_BIND_HOST") or "0.0.0.0"
@@ -1401,32 +1428,59 @@ def check_port(doc: Doctor) -> None:
             "поправьте MESH_PORT в .env",
         )
         return
+
+    if running:
+        match = re.search(r"порт (\d+)", running)
+        daemon_port = int(match.group(1)) if match else None
+        if daemon_port == port:
+            doc.info(
+                f"Порт {port} занимает запущенный демон МЭШ ({running})",
+                "это нормально; второй экземпляр с той же сессией не стартует",
+            )
+        else:
+            doc.info(
+                f"Демон МЭШ уже запущен ({running})",
+                "второй экземпляр с той же сессией не стартует — остановите прежний: "
+                "kill <pid> (или systemctl stop mesh)",
+            )
+    if host in ("0.0.0.0", "::", ""):
+        doc.info(
+            "HTTP API слушает на всех интерфейсах и без пароля",
+            "если бот на этом же сервере — задайте MESH_BIND_HOST=127.0.0.1, чтобы данные "
+            "ребёнка (оценки, ДЗ, расписание) не были видны из интернета",
+        )
+
     problem = _port_error(host, port)
     if problem is None:
         doc.ok(f"Порт {port} свободен — демон сможет его занять")
         return
+    if running and re.search(rf"порт {port}\b", running):
+        return  # порт держит сам демон — уже сказано выше
     free = _free_port(host, avoid=(port,))
     advice = (
-        f"свободный порт: MESH_PORT={free}. Впишите его в .env (если ключ уже есть — поправьте "
+        f"закрепить свободный порт: MESH_PORT={free} в .env (если ключ уже есть — поправьте "
         "строку; при повторе ключа действует последняя). Если HTTP API не нужен (бот читает "
         "файлы кэша) — MESH_HTTP=0"
     )
     if problem == "denied":
         doc.fail(
             f"Нет прав слушать порт {port}",
-            "порты ниже 1024 доступны только root",
+            "порты ниже 1024 доступны только root; демон поднимет API на запасном порту",
             advice,
         )
     elif _is_mesh_daemon(port):
-        doc.info(
-            f"На порту {port} уже работает демон МЭШ",
-            "это нормально, если вы его запускали; второй экземпляр на этот порт не встанет",
+        doc.warn(
+            f"На порту {port} отвечает другой демон МЭШ",
+            "возможно, прежний запуск из другого каталога или от другого пользователя; "
+            "демон поднимет API на запасном порту",
+            advice + "; прежний запуск можно остановить: pkill -f mesh_daemon.py",
         )
     else:
         owner = _port_owner(port)
         doc.warn(
             f"Порт {port} занят " + (f"процессом {owner}" if owner else "другим процессом"),
-            "демон не сможет запуститься на этом порту",
+            f"сбору данных это не помешает: при старте демон поднимет HTTP API на запасном порту "
+            f"(сейчас свободен {free}); запретить автоподбор — MESH_PORT_STRICT=1",
             advice,
         )
 
