@@ -51,9 +51,11 @@ from typing import Any, Awaitable, Callable
 
 from mesh_client import (
     MeshClient,
+    env_tokens,
     error_hint,
     install_secret_filter,
     is_proxy_config_error,
+    jwt_times,
     load_dotenv,
 )
 
@@ -95,8 +97,11 @@ RUN_ONCE = (os.getenv("MESH_ONCE", "0") or "0").strip().lower() in {
     "1", "true", "yes", "on",
 }
 
-TOKEN = os.getenv("MESH_AUPD_TOKEN")
-REFRESH_TOKEN = os.getenv("MESH_AUPD_REFRESH_TOKEN")
+# токены из .env/окружения — очищенные от артефактов копирования («Bearer …», «aupd_token=…»,
+# целая строка Cookie, кавычки, «;»); пустые значения превращаются в None
+TOKEN, REFRESH_TOKEN = env_tokens()
+# пауза запросов после отказа токена: не долбим МЭШ каждую минуту, пока токен не заменят
+AUTH_RETRY_MIN = int(os.getenv("MESH_AUTH_RETRY_MIN") or 15)
 STUDENT_ID = os.getenv("MESH_STUDENT_ID")
 if STUDENT_ID is not None:
     try:
@@ -214,26 +219,53 @@ def _read_cache(name: str) -> Any | None:
 
 # ---------- клиент ----------
 _client: MeshClient | None = None
+_client_source = "env"
+_SOURCE_NAMES = {"env": ".env/окружения", "session": "файла сессии"}
 
 
-async def _get_client(prefer_session: bool = False) -> MeshClient:
+def _tokens_from(source: str) -> tuple[str | None, str | None]:
+    """Пара (access, refresh) из .env/окружения ('env') или из файла сессии ('session')."""
+    if source == "session":
+        access, refresh = _session_tokens()
+        return access, refresh or ""  # "" — чтобы не подмешивать refresh из окружения
+    return TOKEN, REFRESH_TOKEN
+
+
+def _token_stamp(token: str | None) -> float:
+    """Метка свежести токена: exp (или iat) из JWT, 0 — если это не JWT."""
+    iat, exp = jwt_times(token)
+    return exp or iat or 0.0
+
+
+def _pick_source() -> str:
+    """Откуда брать токены: .env или файл сессии — тот, где токен свежее.
+
+    Файл сессии пишет сам клиент при каждом обновлении/QR-входе, поэтому после
+    `qr-login` или автообновления в нём токены новее, чем устаревшие строки в .env.
+    Если свежее у .env (вы вставили новый токен) — берём его. Если сравнить нельзя
+    (токен не JWT) — предпочитаем файл сессии.
+    """
+    session_token, _ = _session_tokens()
+    if not session_token:
+        return "env"
+    if not TOKEN or session_token == TOKEN:
+        return "session" if not TOKEN else "env"
+    return "env" if _token_stamp(TOKEN) > _token_stamp(session_token) else "session"
+
+
+async def _get_client(source: str | None = None) -> MeshClient:
     """Единый клиент на весь демон.
 
     Клиент переиспользуется, чтобы обновлённый (ротированный) токен не терялся
     между задачами: refresh_session() обновляет токены внутри клиента и пишет их
     в файл сессии, но переменные окружения остаются прежними.
     """
-    global _client
+    global _client, _client_source
     if _client is not None:
         return _client
 
-    token = TOKEN
-    refresh = REFRESH_TOKEN
-    if prefer_session:
-        session_token, session_refresh = _session_tokens()
-        token = session_token or token
-        refresh = session_refresh or refresh
-
+    source = source or _pick_source()
+    token, refresh = _tokens_from(source)
     client = MeshClient(
         aupd_token=token,
         aupd_refresh_token=refresh,
@@ -247,7 +279,8 @@ async def _get_client(prefer_session: bool = False) -> MeshClient:
             "Не найден aupd_token. Задайте MESH_AUPD_TOKEN в .env или выполните "
             "python3 mesh_client.py qr-login"
         )
-    _client = client
+    _client, _client_source = client, source
+    log.info("Токены взяты из %s", _SOURCE_NAMES[source])
     return _client
 
 
@@ -279,6 +312,40 @@ _job_locks: dict[str, asyncio.Lock] = {
 }
 
 
+# ---------- пауза после отказа токена ----------
+_auth_block: dict[str, Any] = {"until": None, "session": None}
+
+
+def _block_after_auth_error() -> None:
+    """Токен не принят: приостановить запросы, пока его не заменят (или не пройдёт пауза)."""
+    until = _now() + timedelta(minutes=AUTH_RETRY_MIN)
+    _auth_block["until"] = until
+    _auth_block["session"] = _session_tokens()
+    log.error(
+        "Токен не принят — запросы к МЭШ приостановлены до %s (потом попробую снова). "
+        "Чтобы возобновить сразу: python3 mesh_client.py qr-login — демон заметит новые "
+        "токены в файле сессии сам. Проверка токена: python3 mesh_doctor.py",
+        until.strftime("%H:%M"),
+    )
+
+
+async def _auth_unblocked() -> bool:
+    """True, если можно обращаться к МЭШ (нет паузы после отказа токена)."""
+    until = _auth_block["until"]
+    if until is None:
+        return True
+    if _session_tokens() != _auth_block["session"]:
+        log.info("Токены в файле сессии изменились (новый вход?) — возобновляю запросы к МЭШ")
+    elif _now() < until:
+        return False
+    else:
+        log.info("Пауза после отказа токена закончилась — пробую снова")
+    _auth_block["until"] = None
+    _auth_block["session"] = None
+    await _reset_client()  # заново выбрать самые свежие токены
+    return True
+
+
 async def _fetch(
     name: str,
     action: Callable[[MeshClient], Awaitable[Any]],
@@ -297,25 +364,27 @@ async def _fetch(
             return await action(client)
         except Exception as exc:
             if _is_auth_error(exc) and not switched:
-                session_token, _ = _session_tokens()
-                if session_token and session_token != client.aupd_token:
+                other = "env" if _client_source == "session" else "session"
+                other_token, _ = _tokens_from(other)
+                if other_token and other_token != client.aupd_token:
                     log.warning(
-                        "%s: токен из окружения отклонён, переключаюсь на токен из %s",
-                        name, SESSION_FILE,
+                        "%s: токен из %s отклонён, пробую токен из %s",
+                        name, _SOURCE_NAMES[_client_source], _SOURCE_NAMES[other],
                     )
                     await _reset_client()
-                    client = await _get_client(prefer_session=True)
+                    client = await _get_client(other)
                     switched = True
                     continue
+            if is_proxy_config_error(exc) or _is_auth_error(exc):
+                # 407 / кривой адрес прокси / отказ токена: повтор ничего не изменит, а серия
+                # неверных логинов может кончиться блокировкой — нужно исправить настройку.
+                # Причину с подсказкой запишет вызывающий код.
+                raise
             hint = error_hint(exc)
             log.warning(
                 "%s: попытка %d/%d не удалась: %s%s",
                 name, attempt, retries, exc, f" — {hint}" if hint else "",
             )
-            if is_proxy_config_error(exc):
-                # 407 / кривой адрес прокси: с десятой попытки ничего не изменится, а
-                # серия неверных логинов у провайдера прокси может кончиться блокировкой
-                raise
             if attempt < retries:
                 await asyncio.sleep(delay)
                 delay *= 2
@@ -366,6 +435,8 @@ async def job_marks() -> None:
 async def _maybe_run(name: str, coro, last_key: str, condition: bool) -> None:
     if not condition:
         return
+    if not await _auth_unblocked():
+        return  # токен не принят — ждём новый токен или конца паузы
     last = _last.get(last_key)
     if last is not None and (_now() - last).total_seconds() < 60:
         return  # защита от двойного запуска
@@ -378,6 +449,8 @@ async def _maybe_run(name: str, coro, last_key: str, condition: bool) -> None:
     except Exception as e:
         hint = error_hint(e)
         log.error("Задача %s завершилась с ошибкой: %s%s", name, e, f" — {hint}" if hint else "")
+        if _is_auth_error(e):
+            _block_after_auth_error()
 
 
 # ---------- планировщик ----------
@@ -441,6 +514,10 @@ async def status() -> dict[str, Any]:
         "last_update": {k: (v.isoformat() if v else None) for k, v in _last.items()},
         "cache_files": [p.name for p in CACHE_DIR.iterdir() if p.is_file()],
         "cache_dir": str(CACHE_DIR),
+        # не None — токен не принят, запросы к МЭШ приостановлены до этого времени
+        "auth_blocked_until": (
+            _auth_block["until"].isoformat() if _auth_block["until"] else None
+        ),
     }
 
 
@@ -524,6 +601,13 @@ async def _initial_sync() -> None:
                     "Ошибка настройки прокси (MESH_PROXY) — остальные запросы стартовой "
                     "синхронизации пропускаю, они упадут так же"
                 )
+                break
+            if _is_auth_error(e):
+                log.error(
+                    "Токен не принят — остальные запросы стартовой синхронизации пропускаю, "
+                    "они упадут так же"
+                )
+                _block_after_auth_error()
                 break
             await asyncio.sleep(1)
     files = ", ".join(

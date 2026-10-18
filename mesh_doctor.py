@@ -183,18 +183,23 @@ class Doctor:
             else:
                 self._print(self._c("✔ Локальные проверки пройдены (сеть не проверялась).", GREEN))
             return 0
+        shown_hints: set[str] = set()
+
+        def show(f: dict[str, Any]) -> None:
+            self._print(f"  • {f['title']}")
+            hint = f.get("hint")
+            if hint and hint not in shown_hints:  # одинаковую подсказку печатаем один раз
+                shown_hints.add(hint)
+                self._print(f"    → {hint}")
+
         if fails:
             self._print(self._c(f"✖ Критичных проблем: {len(fails)}", RED))
             for f in fails:
-                self._print(f"  • {f['title']}")
-                if f.get("hint"):
-                    self._print(f"    → {f['hint']}")
+                show(f)
         if warns:
             self._print(self._c(f"⚠ Предупреждений: {len(warns)}", YELLOW))
             for f in warns:
-                self._print(f"  • {f['title']}")
-                if f.get("hint"):
-                    self._print(f"    → {f['hint']}")
+                show(f)
         self._print()
         self._print("Подробности: python3 mesh_doctor.py --json")
         return 1 if fails else 2
@@ -448,6 +453,320 @@ def read_token(explicit: str | None, env_values: dict[str, str] | None = None) -
     return None, ""
 
 
+def cookie_value(text: str | None, name: str) -> str | None:
+    """Достать значение cookie `name` из строки вида «a=1; name=XYZ; b=2» (или None)."""
+    match = re.search(rf"(?:^|[;\s]){re.escape(name)}\s*=\s*([^;\s]+)", text or "")
+    return match.group(1) if match else None
+
+
+def clean_token(value: str | None, cookie: str = "aupd_token") -> str | None:
+    """Та же очистка, что делает клиент: «Bearer …», «aupd_token=…», строка Cookie, кавычки, «;»."""
+    text = (value or "").strip().strip("'\"").strip()
+    if not text:
+        return None
+    from_cookie = cookie_value(text, cookie)
+    if from_cookie:
+        return from_cookie.strip("'\"")
+    if text.lower().startswith("bearer "):
+        text = text[len("bearer "):].strip()
+    text = text.rstrip(";").strip().strip("'\"").strip()
+    return text or None
+
+
+def read_refresh_token(env_values: dict[str, str] | None = None) -> tuple[str | None, str]:
+    """Найти refresh-токен: env -> .env -> файл сессии."""
+    names = ("MESH_AUPD_REFRESH_TOKEN", "AUPD_REFRESH_TOKEN")
+    for name in names:
+        value = os.getenv(name)
+        if value and value.strip():
+            return value.strip(), f"переменная {name}"
+    for name in names:
+        value = (env_values or {}).get(name)
+        if value and value.strip():
+            return value.strip(), f"файл .env ({name})"
+    session = Path(os.getenv("MESH_SESSION_FILE", str(Path.home() / ".mesh_session.json")))
+    try:
+        data = json.loads(session.read_text(encoding="utf-8"))
+        token = data.get("aupd_refresh_token")
+        if token:
+            return str(token), f"файл {session}"
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None, ""
+
+
+# --- анализ токена: локально, без сети, без раскрытия содержимого ---------------
+
+_B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_CLAIM_RE = re.compile(r"^[A-Za-z0-9:/._\-]{1,80}$")
+# ожидаемая длина подписи JWT (base64url без «=») для типовых алгоритмов
+_JWT_SIG_LENGTHS: dict[str, tuple[int, ...]] = {
+    "HS256": (43,), "HS384": (64,), "HS512": (86,),
+    "RS256": (342, 683), "RS384": (342, 683), "RS512": (342, 683),
+    "PS256": (342, 683), "PS384": (342, 683), "PS512": (342, 683),
+    "ES256": (86,), "ES384": (128,), "ES512": (176,), "EdDSA": (86,),
+}
+
+# состояние для вердиктов «сервер вернул 401»: результат анализа токена и наличие refresh
+_STATE: dict[str, Any] = {"token_info": None, "has_refresh": False}
+
+
+class TokenInfo(NamedTuple):
+    kind: str  # "empty" | "jwt" | "opaque"
+    problems: tuple[str, ...]  # настоящие ошибки записи/копирования (клиент их не исправит)
+    fixed: tuple[str, ...]  # артефакты копирования, которые клиент уберёт сам
+    alg: str | None
+    issued: float | None
+    expires: float | None
+    claims: tuple[str, ...]  # только ИМЕНА полей payload — значения могут быть личными
+    issuer: str | None  # iss/aud/azp — только «безопасные» значения
+    audience: str | None
+    is_refresh: bool
+
+
+def _b64url_json(segment: str) -> dict[str, Any] | None:
+    import base64
+
+    try:
+        raw = base64.urlsafe_b64decode(segment + "=" * (-len(segment) % 4))
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _safe_claim(value: Any) -> str | None:
+    """Значение iss/aud/azp, если оно похоже на идентификатор сервиса, иначе «(скрыто)»."""
+    if value is None:
+        return None
+    items = value if isinstance(value, list) else [value]
+    shown: list[str] = []
+    for item in items[:4]:
+        if isinstance(item, str) and _SAFE_CLAIM_RE.match(item):
+            shown.append(item)
+        else:
+            return "(скрыто)"
+    return ", ".join(shown) or None
+
+
+def inspect_token(value: str | None, cookie: str = "aupd_token") -> TokenInfo:
+    """Разобрать токен локально: формат, ошибки копирования, JWT-сроки (iat/exp)."""
+    raw = (value or "").strip()
+    if not raw:
+        return TokenInfo("empty", (), (), None, None, None, (), None, None, False)
+
+    token = clean_token(raw, cookie) or ""
+    fixed: list[str] = []
+    if token != raw:
+        if re.search(rf"(?:^|[;\s]){re.escape(cookie)}\s*=", raw):
+            fixed.append(
+                f"в значении есть «{cookie}=…» (имя cookie или целая строка Cookie) — "
+                "клиент возьмёт из неё только токен"
+            )
+        elif raw.lower().startswith("bearer "):
+            fixed.append("значение начинается со слова «Bearer» — клиент его уберёт")
+        else:
+            fixed.append("по краям значения лишние кавычки, «;» или пробелы — клиент их уберёт")
+
+    problems: list[str] = []
+    if re.search(r"\s", token):
+        problems.append(
+            "внутри токена есть пробел или перенос строки — похоже, токен вставился с разрывом"
+        )
+    if "%" in token:
+        problems.append("в токене есть «%» — похоже, скопировано url-кодированное значение")
+
+    parts = token.split(".")
+    header = payload = None
+    if len(parts) == 3 and parts[0] and parts[1] and all(
+        _B64URL_RE.match(p) for p in parts if p
+    ):
+        header, payload = _b64url_json(parts[0]), _b64url_json(parts[1])
+    if header is None or payload is None:
+        if token.startswith("eyJ"):
+            problems.append(
+                "токен начинается как JWT (eyJ…), но не разбирается — скорее всего, он "
+                "повреждён или обрезан при копировании"
+            )
+        return TokenInfo(
+            "opaque", tuple(problems), tuple(fixed), None, None, None, (), None, None, False
+        )
+
+    alg = header.get("alg") if isinstance(header.get("alg"), str) else None
+    sig_len = len(parts[2])
+    if alg and alg.lower() != "none":
+        expected = _JWT_SIG_LENGTHS.get(alg)
+        if sig_len == 0:
+            problems.append("у токена нет подписи — он обрезан при копировании")
+        elif expected and sig_len not in expected:
+            problems.append(
+                f"длина подписи ({sig_len} симв.) необычна для {alg} "
+                f"(ожидается {' или '.join(str(n) for n in expected)}) — токен мог обрезаться "
+                "при копировании"
+            )
+
+    def number(key: str) -> float | None:
+        raw_value = payload.get(key)
+        if isinstance(raw_value, (int, float)) and not isinstance(raw_value, bool):
+            return raw_value / 1000.0 if raw_value > 1e11 else float(raw_value)
+        return None
+
+    marks = " ".join(
+        str(item).lower()
+        for item in (
+            header.get("typ"),
+            payload.get("typ"),
+            payload.get("token_type"),
+            payload.get("token_use"),
+        )
+        if item
+    )
+    return TokenInfo(
+        "jwt",
+        tuple(problems),
+        tuple(fixed),
+        alg,
+        number("iat"),
+        number("exp"),
+        tuple(sorted(str(k) for k in payload)),
+        _safe_claim(payload.get("iss")),
+        _safe_claim(payload.get("aud")),
+        "refresh" in marks,
+    )
+
+
+def human_duration(seconds: float) -> str:
+    seconds = int(abs(seconds))
+    if seconds < 90:
+        return f"{seconds} с"
+    minutes = seconds // 60
+    if minutes < 120:
+        return f"{minutes} мин"
+    hours, rest = divmod(minutes, 60)
+    if hours < 48:
+        return f"{hours} ч {rest} мин" if rest else f"{hours} ч"
+    return f"{hours // 24} дн {hours % 24} ч"
+
+
+def reissue_hint(has_refresh: bool) -> str:
+    """Что делать, если токен отклонён или истёк."""
+    if has_refresh:
+        return (
+            "попробуйте обновить: python3 mesh_client.py refresh; если и refresh-токен "
+            "отклонён — войдите через QR: python3 mesh_client.py qr-login"
+        )
+    return (
+        "войдите через QR прямо на сервере: python3 mesh_client.py qr-login — это отдельная "
+        "сессия (access + refresh токены): браузер её не перебьёт, а демон дальше сам "
+        "обновляет токены"
+    )
+
+
+NO_REFRESH_HINT = (
+    "получите пару токенов через QR: python3 mesh_client.py qr-login — он сохранит access и "
+    "refresh в файл сессии, и дальше демон обновляет их сам"
+)
+
+
+def report_token(
+    doc: "Doctor",
+    label: str,
+    info: TokenInfo,
+    has_refresh: bool,
+    refresh_kind: bool = False,
+) -> None:
+    """Показать результат локального анализа токена (без значений и личных данных).
+
+    refresh_kind=True — это сам refresh-токен (для него подсказки и проверки другие).
+    """
+    reissue = (
+        "refresh-токен больше не годится — войдите заново через QR: "
+        "python3 mesh_client.py qr-login"
+        if refresh_kind
+        else reissue_hint(has_refresh)
+    )
+    for note in info.fixed:
+        doc.warn(
+            f"{label}: в записи лишнее (клиент исправит само)",
+            note,
+            "лучше поправить .env: оставьте только значение токена",
+        )
+    for problem in info.problems:
+        doc.warn(f"{label}: запись выглядит неправильно", problem)
+    if info.kind == "opaque":
+        doc.info(
+            f"{label}: формат — не JWT",
+            "срок действия по самому токену определить нельзя",
+        )
+        return
+    if info.kind != "jwt":
+        return
+
+    details = []
+    if info.issuer:
+        details.append(f"iss={info.issuer}")
+    if info.audience:
+        details.append(f"aud={info.audience}")
+    details.append("поля: " + ", ".join(info.claims))
+    doc.info(f"{label}: JWT, алгоритм {info.alg or '?'}", "; ".join(details))
+
+    now = time.time()
+    if info.expires is None:
+        doc.info(f"{label}: в токене нет поля exp — срок действия по нему определить нельзя")
+    elif info.expires <= now:
+        doc.fail(
+            f"{label} истёк {human_duration(now - info.expires)} назад",
+            "по полю exp в самом токене",
+            reissue,
+        )
+    else:
+        left = info.expires - now
+        detail = (
+            f"выдан {human_duration(now - info.issued)} назад; " if info.issued else ""
+        ) + f"истекает через {human_duration(left)}"
+        if info.issued:
+            detail += f" (срок жизни {human_duration(info.expires - info.issued)})"
+        if left < 600:
+            doc.warn(f"{label} скоро истечёт", detail, reissue)
+        else:
+            doc.ok(f"{label}: срок действия не вышел", detail)
+    if info.is_refresh and not refresh_kind:
+        doc.fail(
+            f"{label} похож на REFRESH-токен",
+            "в поле access-токена должен лежать aupd_token, а не refresh",
+            "возьмите cookie aupd_token (не aupd_refresh_token) с school.mos.ru",
+        )
+
+
+def token_rejected_details() -> tuple[str, str]:
+    """(пояснение, подсказка) для вердикта «сервер вернул 401» с учётом анализа токена."""
+    info: TokenInfo | None = _STATE["token_info"]
+    hint = reissue_hint(bool(_STATE["has_refresh"]))
+    now = time.time()
+    if info is None or info.kind == "empty":
+        return "сервер не принял токен", hint
+    if info.problems:
+        return (
+            "в записи токена есть ошибки (см. раздел «Конфигурация») — исправьте их и повторите",
+            hint,
+        )
+    if info.kind == "jwt" and info.expires is not None:
+        if info.expires <= now:
+            return (
+                f"по полю exp токен истёк {human_duration(now - info.expires)} назад — "
+                "это и есть причина",
+                hint,
+            )
+        return (
+            "срок действия по полю exp ещё не вышел, но сервер токен не принял. Частые "
+            "причины: токен заменён новым (если сессия открыта в браузере, страница сама "
+            "обновляет токены, и скопированный устаревает), токен обрезан при копировании "
+            "либо взят не с school.mos.ru",
+            hint,
+        )
+    return "сервер не принял токен; срок действия по самому токену определить нельзя", hint
+
+
 def looks_like_antibot(body: str) -> list[str]:
     low = body.lower()
     return [m for m in ANTIBOT_MARKERS if m in low]
@@ -604,6 +923,10 @@ def check_config(
     token_source: str,
     env_file: Path | None,
     env_values: dict[str, str],
+    refresh: str | None = None,
+    refresh_source: str = "",
+    token_raw: str | None = None,
+    refresh_raw: str | None = None,
 ) -> ProxyInfo | None:
     doc.section("Конфигурация")
     if env_file is not None:
@@ -620,8 +943,46 @@ def check_config(
             "чтобы работал токен из ~/.mesh_session.json",
         )
 
+    token_info = inspect_token(token_raw if token_raw is not None else token)
+    _STATE["token_info"] = token_info
+    _STATE["has_refresh"] = bool(refresh)
     if token:
         doc.ok("Токен найден", f"источник: {token_source}, значение: {mask_secret(token)}")
+        report_token(doc, "Токен", token_info, bool(refresh))
+        if refresh:
+            doc.ok(
+                "Refresh-токен найден",
+                f"источник: {refresh_source}, значение: {mask_secret(refresh)}",
+            )
+            if refresh.strip() == token.strip():
+                doc.fail(
+                    "Access- и refresh-токены совпадают",
+                    "в обоих полях лежит одно и то же значение",
+                    "access — это cookie aupd_token, refresh — cookie aupd_refresh_token",
+                )
+            else:
+                report_token(
+                    doc,
+                    "Refresh-токен",
+                    inspect_token(
+                        refresh_raw if refresh_raw is not None else refresh, "aupd_refresh_token"
+                    ),
+                    True,
+                    refresh_kind=True,
+                )
+        else:
+            remaining = (
+                token_info.expires - time.time()
+                if token_info.kind == "jwt" and token_info.expires is not None
+                else None
+            )
+            long_lived = remaining is not None and remaining > 3 * 86400
+            (doc.info if long_lived else doc.warn)(
+                "Refresh-токена нет — демон не сможет обновлять токен сам",
+                "access-токен живёт ограниченное время; когда оно выйдет, данные перестанут "
+                "обновляться",
+                "" if long_lived else NO_REFRESH_HINT,
+            )
     else:
         doc.warn(
             "Токен не найден",
@@ -962,12 +1323,8 @@ def check_proxy(doc: Doctor, proxy: ProxyInfo, token: str | None) -> bool:
         doc.ok("Токен рабочий (HTTP 200)", f"профиль получен, детей в семье: {children}")
     elif status == 401:
         if token:
-            doc.fail(
-                "Токен отклонён (401) — прокси при этом работает",
-                "токен истёк или выдан для другого устройства",
-                "обновите токен: python3 mesh_client.py refresh (нужен aupd_refresh_token) "
-                "или войдите заново: python3 mesh_client.py qr-login",
-            )
+            detail, hint = token_rejected_details()
+            doc.fail("Токен отклонён (401) — прокси при этом работает", detail, hint)
         else:
             doc.info("МЭШ ответил 401: токена нет — это ожидаемо, осталось получить токен")
     elif status == 429:
@@ -1186,12 +1543,11 @@ def check_http(doc: Doctor, token: str | None) -> dict[str, Any]:
     elif status == 200:
         doc.ok("API отвечает 200 и отдаёт JSON", "токен действителен")
     elif status == 401:
-        doc.fail(
-            "API вернул 401 — токен не принят",
-            "токен истёк или выдан для другого домена/устройства",
-            "обновите токен: python3 mesh_client.py refresh (нужен aupd_refresh_token) "
-            "или войдите заново: python3 mesh_client.py qr-login",
-        )
+        if token:
+            detail, hint = token_rejected_details()
+            doc.fail("API вернул 401 — токен не принят", detail, hint)
+        else:
+            doc.info("API вернул 401: токена нет — это ожидаемо")
     elif status == 403:
         doc.fail(
             "API вернул 403 — доступ запрещён",
@@ -1317,7 +1673,8 @@ def check_token_only(doc: Doctor, token: str | None) -> None:
         children = len((data.get("children") or []))
         doc.ok("Токен рабочий (HTTP 200)", f"профиль получен, детей в семье: {children}")
     elif status == 401:
-        doc.fail("Токен отклонён (401)", "нужен новый aupd_token")
+        detail, hint = token_rejected_details()
+        doc.fail("Токен отклонён (401)", detail, hint)
     elif status == 403:
         doc.fail("Токен отклонён (403)", "блокировка или нет прав")
     else:
@@ -1342,11 +1699,21 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     env_file, env_values = load_dotenv()
+    # источник токена определяем до того, как .env попадёт в окружение, иначе значения из
+    # .env выглядели бы как «переменная окружения»
+    token_raw, token_source = read_token(args.token, env_values)
+    refresh_raw, refresh_source = read_refresh_token(env_values)
+    # как и клиент, очищаем вставленные значения от «Bearer», «aupd_token=», строки Cookie
+    token = clean_token(token_raw)
+    refresh = clean_token(refresh_raw, "aupd_refresh_token") or cookie_value(
+        token_raw, "aupd_refresh_token"
+    )
     for key, value in env_values.items():
         os.environ.setdefault(key, value)
-
-    token, token_source = read_token(args.token, env_values)
     collect_secrets(token, env_values)  # с этого момента они вырезаются из любого вывода
+    register_secret(token_raw)
+    register_secret(refresh)
+    register_secret(refresh_raw)
     doc = Doctor(
         use_color=not args.json and not args.no_color and sys.stdout.isatty(),
         quiet=args.json,
@@ -1359,7 +1726,10 @@ def main(argv: list[str] | None = None) -> int:
 
     check_python(doc)
     check_packages(doc)
-    proxy = check_config(doc, token, token_source, env_file, env_values)
+    proxy = check_config(
+        doc, token, token_source, env_file, env_values, refresh, refresh_source,
+        token_raw=token_raw, refresh_raw=refresh_raw,
+    )
 
     proxy_ok = False
     if not args.skip_network:
@@ -1390,6 +1760,7 @@ def main(argv: list[str] | None = None) -> int:
                 {
                     "findings": doc.findings,
                     "has_token": bool(token),
+                    "has_refresh_token": bool(refresh),
                     "token_source": scrub(token_source),
                     "proxy": mask_proxy(proxy.url) if proxy else None,
                     "proxy_works": proxy_ok if proxy else None,

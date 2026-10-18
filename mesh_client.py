@@ -329,20 +329,84 @@ class MeshSession:
     student_id: int | None = None
 
 
+def cookie_value(text: str | None, name: str) -> str | None:
+    """Достать значение cookie `name` из строки вида «a=1; name=XYZ; b=2» (или None)."""
+    match = re.search(rf"(?:^|[;\s]){re.escape(name)}\s*=\s*([^;\s]+)", text or "")
+    return match.group(1) if match else None
+
+
+def clean_token(value: str | None, cookie: str = "aupd_token") -> str | None:
+    """Привести вставленное значение к «чистому» токену.
+
+    Принимает сам токен, а также типичные артефакты копирования из браузера:
+    «Bearer <токен>», «aupd_token=<токен>», целую строку Cookie с несколькими cookie,
+    кавычки по краям и «;» на конце. Пустое значение превращается в None.
+    """
+    text = (value or "").strip().strip("'\"").strip()
+    if not text:
+        return None
+    from_cookie = cookie_value(text, cookie)
+    if from_cookie:
+        return from_cookie.strip("'\"")
+    if text.lower().startswith("bearer "):
+        text = text[len("bearer "):].strip()
+    text = text.rstrip(";").strip().strip("'\"").strip()
+    return text or None
+
+
+def jwt_times(token: str | None) -> tuple[float | None, float | None]:
+    """(iat, exp) из JWT-токена без проверки подписи; (None, None), если это не JWT."""
+    import base64
+
+    parts = (token or "").strip().split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None, None
+    try:
+        payload = json.loads(
+            base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)).decode("utf-8")
+        )
+    except (ValueError, UnicodeDecodeError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+
+    def number(key: str) -> float | None:
+        raw = payload.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return raw / 1000.0 if raw > 1e11 else float(raw)  # на случай миллисекунд
+        return None
+
+    return number("iat"), number("exp")
+
+
+_ACCESS_ENV_NAMES = ("MESH_AUPD_TOKEN", "AUPD_TOKEN", "MOSDIARY_TOKEN")
+_REFRESH_ENV_NAMES = ("MESH_AUPD_REFRESH_TOKEN", "AUPD_REFRESH_TOKEN")
+
+
 def _env_token() -> str | None:
-    for name in ("MESH_AUPD_TOKEN", "AUPD_TOKEN", "MOSDIARY_TOKEN"):
-        value = os.getenv(name)
-        if value:
-            return value.strip()
+    for name in _ACCESS_ENV_NAMES:
+        token = clean_token(os.getenv(name))
+        if token:
+            return token
     return None
 
 
 def _env_refresh_token() -> str | None:
-    for name in ("MESH_AUPD_REFRESH_TOKEN", "AUPD_REFRESH_TOKEN"):
-        value = os.getenv(name)
-        if value:
-            return value.strip()
+    for name in _REFRESH_ENV_NAMES:
+        token = clean_token(os.getenv(name), "aupd_refresh_token")
+        if token:
+            return token
+    # в поле access-токена могли вставить целую строку Cookie — refresh берём из неё
+    for name in _ACCESS_ENV_NAMES:
+        token = cookie_value(os.getenv(name), "aupd_refresh_token")
+        if token:
+            return token
     return None
+
+
+def env_tokens() -> tuple[str | None, str | None]:
+    """(access, refresh) из .env/окружения — уже очищенные от артефактов копирования."""
+    return _env_token(), _env_refresh_token()
 
 
 def to_dict(obj: Any) -> Any:
@@ -466,8 +530,8 @@ def error_hint(exc: BaseException) -> str | None:
         status = getattr(exc, "status_code", None)
         if status == 401:
             return (
-                "Токен отклонён (401). Обновите: python3 mesh_client.py refresh "
-                "(нужен aupd_refresh_token) или войдите заново: python3 mesh_client.py qr-login"
+                "Токен отклонён (401). Если есть refresh-токен — python3 mesh_client.py "
+                "refresh, иначе войдите заново через QR: python3 mesh_client.py qr-login"
             )
         if status == 403:
             return (
@@ -481,8 +545,26 @@ def error_hint(exc: BaseException) -> str | None:
             return f"Ошибка на стороне МЭШ ({status}). Попробуйте позже."
         return f"МЭШ вернул HTTP {status}."
     if isinstance(exc, mex.TokenExpired):
-        return "Токен истёк. Обновите: python3 mesh_client.py refresh"
+        if "refresh" in str(exc).lower():
+            return (
+                "Refresh-токен отклонён: он одноразовый и уже использован (например, "
+                "браузером или другой копией демона) либо истёк. Войдите заново через QR: "
+                "python3 mesh_client.py qr-login"
+            )
+        return (
+            "Токен отклонён (401): он истёк, заменён новым или скопирован неверно. "
+            "Проверка токена: python3 mesh_doctor.py. Если есть refresh-токен — "
+            "python3 mesh_client.py refresh, иначе войдите заново через QR: "
+            "python3 mesh_client.py qr-login"
+        )
     if isinstance(exc, mex.AuthenticationRequiredException):
+        if "refresh" in str(exc).lower():
+            return (
+                "Токен отклонён (401), а refresh-токена нет — обновить его автоматически "
+                "нельзя. Войдите заново через QR на этом сервере: python3 mesh_client.py "
+                "qr-login (он сохранит пару токенов, и дальше демон будет обновлять их сам). "
+                "Проверка токена: python3 mesh_doctor.py"
+            )
         return (
             "Не задан aupd_token. Задайте MESH_AUPD_TOKEN или выполните "
             "python3 mesh_client.py qr-login"
@@ -504,9 +586,15 @@ def error_hint(exc: BaseException) -> str | None:
             "python3 mesh_doctor.py" + via_proxy
         )
     if isinstance(exc, mex.InvalidResponseException):
+        if "не является" in str(exc):  # «Ответ API не является корректным JSON / JSON-объектом»
+            return (
+                "Ответ МЭШ не является JSON — чаще всего это антибот-заглушка вместо API. "
+                "Проверьте: python3 mesh_doctor.py"
+            )
         return (
-            "Ответ МЭШ не является JSON — чаще всего это антибот-заглушка вместо API. "
-            "Проверьте: python3 mesh_doctor.py"
+            "МЭШ вернул JSON в неожиданном формате — возможно, изменился API или устарела "
+            "библиотека. Обновите её: pip install -U mosdiary; диагностика: "
+            "python3 mesh_doctor.py"
         )
     if isinstance(exc, mex.QRLoginExpiredException):
         return "Истёк срок действия QR-кода — начните вход заново."
@@ -560,6 +648,8 @@ class MeshClient:
             aupd_token = _env_token()
         if aupd_refresh_token is None:
             aupd_refresh_token = _env_refresh_token()
+        aupd_token = clean_token(aupd_token)
+        aupd_refresh_token = clean_token(aupd_refresh_token, "aupd_refresh_token")
         register_secret(aupd_token)
         register_secret(aupd_refresh_token)
 
@@ -570,6 +660,8 @@ class MeshClient:
             user_agent=user_agent or DEFAULT_USER_AGENT,
         )
         self.student_id = student_id
+        # refresh-токены, которые сервер уже отклонил: они одноразовые, повторно их не шлём
+        self._dead_refresh: set[str] = set()
         self._family: Family | None = None
         self._base_info = None
         self._connected = False
@@ -648,7 +740,17 @@ class MeshClient:
 
     async def refresh(self) -> tuple[str, str]:
         """Обновить пару токенов. Возвращает (aupd_token, aupd_refresh_token)."""
-        result = await self._client.refresh_session()
+        from mosdiary.exceptions import TokenExpired
+
+        current = self._client.aupd_refresh_token
+        if current and current in self._dead_refresh:
+            raise TokenExpired("Сервер отклонил aupd_refresh_token (HTTP 401)")
+        try:
+            result = await self._client.refresh_session()
+        except TokenExpired:
+            if current:
+                self._dead_refresh.add(current)
+            raise
         if isinstance(result, tuple):
             aupd, refresh = result[0], result[1]
         else:  # mosdiary < 0.3.2 возвращает только aupd_token
@@ -1036,10 +1138,48 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("qr-login", parents=[common], help="интерактивный вход по QR-коду Mos ID")
     p.add_argument("--method", default="flash_call", choices=["flash_call", "sms", "email"])
+    p.add_argument(
+        "--show-tokens",
+        action="store_true",
+        help="напечатать токены целиком (по умолчанию скрыты — они и так сохранены в файл сессии)",
+    )
 
-    sub.add_parser("refresh", parents=[common], help="обновить токены")
+    p = sub.add_parser("refresh", parents=[common], help="обновить токены")
+    p.add_argument(
+        "--show-tokens",
+        action="store_true",
+        help="напечатать токены целиком (по умолчанию скрыты — они и так сохранены в файл сессии)",
+    )
 
     return parser
+
+
+def _mask_token(value: str | None) -> str:
+    """Токен для вывода в терминал: только длина (сам токен уже сохранён в файл сессии)."""
+    return f"<скрыто: {len(value)} симв.>" if value else "(нет)"
+
+
+def _tokens_result(client: "MeshClient", aupd: str, refresh: str | None, show: bool) -> dict:
+    """Результат qr-login/refresh. Живые токены в терминал не печатаем без --show-tokens:
+    вывод терминала часто попадает в скриншоты, логи и историю."""
+    if show:
+        return {"aupd_token": aupd, "aupd_refresh_token": refresh}
+    return {
+        "aupd_token": _mask_token(aupd),
+        "aupd_refresh_token": _mask_token(refresh),
+        "saved_to": str(client.session_file),
+        "note": "токены сохранены в файл сессии; напечатать их целиком — флаг --show-tokens",
+    }
+
+
+def _print_terminal_qr(link: str) -> None:
+    """Нарисовать QR-код прямо в терминале (удобно при работе по SSH)."""
+    try:
+        import segno
+
+        segno.make(link, error="m").terminal(compact=True)
+    except Exception:  # noqa: BLE001 — QR в терминале необязателен, ссылка всё равно печатается
+        pass
 
 
 async def _run_cli(args: argparse.Namespace) -> Any:
@@ -1116,16 +1256,22 @@ async def _run_cli(args: argparse.Namespace) -> Any:
             result = await client.get_all()
         elif cmd == "qr-login":
             link, expires = await client.start_qr_login(return_type="link")
-            print(f"Откройте ссылку и подтвердите вход в Mos ID:\n{link}")
+            print(
+                "Подтвердите вход в Mos ID: отсканируйте QR-код приложением Mos.ru на телефоне "
+                "или откройте ссылку на телефоне, где оно установлено."
+            )
+            _print_terminal_qr(link)
+            print(f"Ссылка: {link}")
             print(f"Истекает: {datetime.fromtimestamp(expires).isoformat()}")
+            print("Жду подтверждения входа...", flush=True)
             aupd, refresh = await client.wait_qr_login(
                 expires, verification_method=args.method
             )
             print("Вход выполнен. Токены сохранены в", client.session_file)
-            result = {"aupd_token": aupd, "aupd_refresh_token": refresh}
+            result = _tokens_result(client, aupd, refresh, args.show_tokens)
         elif cmd == "refresh":
             aupd, refresh = await client.refresh()
-            result = {"aupd_token": aupd, "aupd_refresh_token": refresh}
+            result = _tokens_result(client, aupd, refresh, args.show_tokens)
         else:
             raise ValueError(f"Неизвестная команда: {cmd}")
 
