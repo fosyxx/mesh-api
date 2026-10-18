@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import sys
 from dataclasses import dataclass
@@ -49,18 +50,131 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from mosdiary import MOSDiaryClient
-from mosdiary.types.profile import Family, FamilyChild
-from mosdiary.types.homework import Homework
-from mosdiary.types.lessons import LessonDay
-from mosdiary.types.marks import Mark, SubjectMark
-from mosdiary.types.schedule_events import ScheduleEvent
+try:
+    from mosdiary import MOSDiaryClient
+    from mosdiary.types.profile import Family, FamilyChild
+    from mosdiary.types.homework import Homework
+    from mosdiary.types.lessons import LessonDay
+    from mosdiary.types.marks import Mark, SubjectMark
+    from mosdiary.types.schedule_events import ScheduleEvent
+except ModuleNotFoundError as exc:  # pragma: no cover - зависит от окружения
+    raise ImportError(
+        "Не установлена библиотека 'mosdiary'.\n"
+        "Установите зависимости:  python3 -m pip install -r requirements.txt\n"
+        "Требуется Python 3.11+ и mosdiary>=0.3.2."
+    ) from exc
 
 DEFAULT_SESSION_FILE = Path.home() / ".mesh_session.json"
 DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 )
+
+# Начиная с 0.3.2 клиент mosdiary умеет хранить и обновлять aupd_refresh_token.
+# В более старых версиях нет параметра aupd_refresh_token, а refresh_session()
+# возвращает строку вместо пары токенов — с ними этот код несовместим.
+MOSDIARY_MIN_VERSION = (0, 3, 2)
+
+# Прокси для запросов к МЭШ. aiohttp (который использует mosdiary) по умолчанию
+# игнорирует переменные *_PROXY, поэтому прокси задаётся явно через MESH_PROXY.
+PROXY = (os.getenv("MESH_PROXY") or "").strip() or None
+# MESH_TRUST_ENV=1 — разрешить aiohttp использовать HTTPS_PROXY/NO_PROXY из окружения.
+TRUST_ENV = (os.getenv("MESH_TRUST_ENV") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+log = logging.getLogger("mesh_client")
+
+
+def _parse_version(raw: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for chunk in raw.split("."):
+        digits = ""
+        for ch in chunk:
+            if not ch.isdigit():
+                break
+            digits += ch
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def _installed_mosdiary_version() -> str | None:
+    try:
+        from importlib import metadata
+
+        return metadata.version("mosdiary")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _client_kwargs(**kwargs: Any) -> tuple[dict[str, Any], list[str]]:
+    """Оставить только те kwargs, которые поддерживает установленная версия mosdiary."""
+    import inspect
+
+    try:
+        params = inspect.signature(MOSDiaryClient.__init__).parameters
+    except (TypeError, ValueError):  # pragma: no cover
+        return dict(kwargs), []
+    accepted = {k: v for k, v in kwargs.items() if k in params}
+    dropped = sorted(set(kwargs) - set(accepted))
+    return accepted, dropped
+
+
+def _is_socks_proxy(url: str) -> bool:
+    return url.lower().startswith(("socks5://", "socks5h://", "socks4://"))
+
+
+def _build_mosdiary_client(**kwargs: Any) -> "MOSDiaryClient":
+    """Создать клиент mosdiary, адаптируясь к версии установленной библиотеки."""
+    accepted, dropped = _client_kwargs(**kwargs)
+    if "aupd_refresh_token" in dropped:
+        version = _installed_mosdiary_version() or "?"
+        raise RuntimeError(
+            f"Установлена несовместимая версия mosdiary {version}: "
+            "в ней нет параметра aupd_refresh_token, который нужен этому коду.\n"
+            "Исправьте:  pip install -U 'mosdiary>=0.3.2'\n"
+            "Подробности:  python3 mesh_doctor.py"
+        )
+
+    if not PROXY and not TRUST_ENV:
+        return MOSDiaryClient(**accepted)
+    return _ProxiedMOSDiaryClient(**accepted)
+
+
+class _ProxiedMOSDiaryClient(MOSDiaryClient):
+    """Клиент mosdiary с поддержкой прокси.
+
+    aiohttp по умолчанию игнорирует переменные окружения HTTP(S)_PROXY
+    (trust_env=False), поэтому прокси из MESH_PROXY передаётся явно в каждый
+    запрос, а MESH_TRUST_ENV=1 включает штатное поведение aiohttp.
+
+    Для socks5:// нужен пакет aiohttp-socks (он подключается через коннектор).
+    """
+
+    def _ensure_session(self):  # type: ignore[override]
+        if self._session is None or self._session.closed:
+            from aiohttp import ClientSession
+
+            headers = {"User-Agent": self.user_agent} if self.user_agent is not None else None
+            connector = None
+            if PROXY and _is_socks_proxy(PROXY):
+                try:
+                    from aiohttp_socks import ProxyConnector
+                except ImportError as exc:  # pragma: no cover
+                    raise RuntimeError(
+                        "Для socks5-прокси нужен пакет aiohttp-socks: "
+                        "pip install aiohttp-socks"
+                    ) from exc
+                connector = ProxyConnector.from_url(PROXY)
+            self._session = ClientSession(
+                headers=headers, trust_env=TRUST_ENV, connector=connector
+            )
+        return self._session
+
+    async def _send_request(self, method, endpoint, *args, **kwargs):  # type: ignore[override]
+        if PROXY and not _is_socks_proxy(PROXY) and not kwargs.get("proxy"):
+            kwargs["proxy"] = PROXY
+        return await super()._send_request(method, endpoint, *args, **kwargs)
 
 
 @dataclass
@@ -113,6 +227,54 @@ def _default_range(days: int) -> tuple[date, date]:
     return today, today + timedelta(days=days)
 
 
+def error_hint(exc: BaseException) -> str | None:
+    """Человекочитаемая подсказка по типичным ошибкам mosdiary."""
+    from mosdiary import exceptions as mex
+
+    if isinstance(exc, mex.APIHTTPException):
+        status = getattr(exc, "status_code", None)
+        if status == 401:
+            return (
+                "Токен отклонён (401). Обновите: python3 mesh_client.py refresh "
+                "(нужен aupd_refresh_token) или войдите заново: python3 mesh_client.py qr-login"
+            )
+        if status == 403:
+            return (
+                "Доступ запрещён (403). Чаще всего это антибот-защита (Raptor) по IP вашего VPS. "
+                "Проверьте: python3 mesh_doctor.py. При блокировке по IP помогает российский "
+                "адрес: MESH_PROXY=http://user:pass@host:port"
+            )
+        if status == 429:
+            return "Лимит запросов (429). Уменьшите частоту опроса (MESH_HOMEWORK_INTERVAL_MIN)."
+        if status and status >= 500:
+            return f"Ошибка на стороне МЭШ ({status}). Попробуйте позже."
+        return f"МЭШ вернул HTTP {status}."
+    if isinstance(exc, mex.TokenExpired):
+        return "Токен истёк. Обновите: python3 mesh_client.py refresh"
+    if isinstance(exc, mex.AuthenticationRequiredException):
+        return (
+            "Не задан aupd_token. Задайте MESH_AUPD_TOKEN или выполните "
+            "python3 mesh_client.py qr-login"
+        )
+    if isinstance(exc, mex.APITimeoutException):
+        return "Таймаут обращения к МЭШ. Проверьте доступность school.mos.ru: python3 mesh_doctor.py"
+    if isinstance(exc, mex.APIConnectionException):
+        return "Не удалось соединиться с МЭШ. Проверьте сеть и прокси: python3 mesh_doctor.py"
+    if isinstance(exc, mex.InvalidResponseException):
+        return (
+            "Ответ МЭШ не является JSON — чаще всего это антибот-заглушка вместо API. "
+            "Проверьте: python3 mesh_doctor.py"
+        )
+    if isinstance(exc, mex.QRLoginExpiredException):
+        return "Истёк срок действия QR-кода — начните вход заново."
+    if isinstance(exc, mex.TwoFactorRequiredException):
+        return "Mos ID требует второй фактор (SMS/звонок/почта)."
+    if isinstance(exc, (ImportError, RuntimeError)) and "mosdiary" in str(exc).lower():
+        # само сообщение уже содержит инструкцию, добавим только ссылку на диагностику
+        return "Подробности: python3 mesh_doctor.py"
+    return None
+
+
 class MeshClient:
     """Асинхронный клиент МЭШ.
 
@@ -136,7 +298,11 @@ class MeshClient:
         timeout: float = 30.0,
         auto_load_session: bool = True,
     ) -> None:
-        self.session_file = Path(session_file) if session_file else DEFAULT_SESSION_FILE
+        self.session_file = (
+            Path(session_file)
+            if session_file
+            else Path(os.getenv("MESH_SESSION_FILE") or DEFAULT_SESSION_FILE)
+        )
 
         # 1) явный токен, 2) env, 3) файл сессии
         if aupd_token is None and auto_load_session and self.session_file.exists():
@@ -152,7 +318,7 @@ class MeshClient:
         if aupd_refresh_token is None:
             aupd_refresh_token = _env_refresh_token()
 
-        self._client = MOSDiaryClient(
+        self._client = _build_mosdiary_client(
             aupd_token=aupd_token,
             aupd_refresh_token=aupd_refresh_token,
             timeout=timeout,
@@ -162,6 +328,7 @@ class MeshClient:
         self._family: Family | None = None
         self._base_info = None
         self._connected = False
+        self.last_error: Exception | None = None
 
     # ---------- lifecycle ----------
 
@@ -198,15 +365,18 @@ class MeshClient:
             else:
                 self.student_id = family.profile.id
             self._client.id = self.student_id
-        except Exception:
-            # не критично: возможно, токен невалиден
-            pass
+        except Exception as exc:
+            # не критично: возможно, токен невалиден — но причину запомним,
+            # иначе настоящая причина (401/403/таймаут) теряется в трассировке
+            self.last_error = exc
+            log.debug("Не удалось получить профиль семьи: %r", exc)
         # uid для schedule_events
         try:
             if self._client.uid is None:
                 await self._client.get_base_info()
-        except Exception:
-            pass
+        except Exception as exc:
+            self.last_error = exc
+            log.debug("Не удалось получить base info: %r", exc)
 
     async def _call(self, coro_factory: Callable[[], Any]) -> Any:
         """Вызвать корутину с авто-рефрешем при TokenExpired."""
@@ -233,7 +403,14 @@ class MeshClient:
 
     async def refresh(self) -> tuple[str, str]:
         """Обновить пару токенов. Возвращает (aupd_token, aupd_refresh_token)."""
-        aupd, refresh = await self._client.refresh_session()
+        result = await self._client.refresh_session()
+        if isinstance(result, tuple):
+            aupd, refresh = result[0], result[1]
+        else:  # mosdiary < 0.3.2 возвращает только aupd_token
+            aupd, refresh = result, self._client.aupd_refresh_token
+        self._client.aupd_token = aupd
+        if refresh:
+            self._client.aupd_refresh_token = refresh
         self.save_session()
         return aupd, refresh
 
@@ -535,62 +712,104 @@ class SyncMeshClient:
 
 # ---------- CLI ----------
 
+def _add_common_options(parser: argparse.ArgumentParser, suppress: bool = False) -> None:
+    """Общие опции CLI.
+
+    suppress=True нужен для дочерних парсеров: argparse иначе перезапишет
+    значения, заданные до имени команды, своими значениями по умолчанию.
+    Благодаря этому работают оба порядка:
+        mesh_client.py --token XXX info
+        mesh_client.py info --token XXX
+    """
+    default = argparse.SUPPRESS if suppress else None
+    parser.add_argument("--token", default=default, help="aupd_token (или env MESH_AUPD_TOKEN)")
+    parser.add_argument("--refresh-token", default=default, help="aupd_refresh_token")
+    parser.add_argument("--student-id", type=int, default=default, help="ID ученика")
+    parser.add_argument("--session-file", default=default, help="путь к JSON-сессии")
+    parser.add_argument("--out", default=default, help="сохранить результат в JSON-файл")
+    parser.add_argument(
+        "--pretty",
+        action="store_true",
+        default=argparse.SUPPRESS if suppress else False,
+        help="красивый JSON",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=argparse.SUPPRESS if suppress else 30.0,
+        help="таймаут HTTP-запросов, c",
+    )
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="МЭШ: расписание, ДЗ и оценки через MOSDiary (без автологина)."
     )
-    parser.add_argument("--token", help="aupd_token (или env MESH_AUPD_TOKEN)")
-    parser.add_argument("--refresh-token", help="aupd_refresh_token")
-    parser.add_argument("--student-id", type=int, help="ID ученика")
-    parser.add_argument("--session-file", help="путь к JSON-сессии")
-    parser.add_argument("--out", help="сохранить результат в JSON-файл")
-    parser.add_argument("--pretty", action="store_true", help="красивый JSON")
+    _add_common_options(parser)
+
+    common = argparse.ArgumentParser(add_help=False)
+    _add_common_options(common, suppress=True)
 
     sub = parser.add_subparsers(dest="command", required=True)
 
-    sub.add_parser("info", help="профиль пользователя")
-    sub.add_parser("students", help="список детей/аккаунтов")
-    p = sub.add_parser("select-student", help="выбрать ученика")
+    p = sub.add_parser("doctor", parents=[common], help="диагностика окружения и доступа к API МЭШ")
+    p.add_argument("--json", action="store_true", help="вывести отчёт в JSON")
+    p.add_argument("--skip-network", action="store_true", help="без сетевых проверок")
+
+    sub.add_parser("info", parents=[common], help="профиль пользователя")
+    sub.add_parser("students", parents=[common], help="список детей/аккаунтов")
+    p = sub.add_parser("select-student", parents=[common], help="выбрать ученика")
     p.add_argument("id", type=int)
 
-    p = sub.add_parser("lessons", help="расписание уроков")
+    p = sub.add_parser("lessons", parents=[common], help="расписание уроков")
     p.add_argument("--days", type=int, default=7)
     p.add_argument("--from", dest="from_date")
     p.add_argument("--to", dest="to_date")
 
-    p = sub.add_parser("homework", help="домашние задания")
+    p = sub.add_parser("homework", parents=[common], help="домашние задания")
     p.add_argument("--days", type=int, default=14)
     p.add_argument("--from", dest="from_date")
     p.add_argument("--to", dest="to_date")
 
-    p = sub.add_parser("marks", help="оценки по предметам")
+    p = sub.add_parser("marks", parents=[common], help="оценки по предметам")
 
-    p = sub.add_parser("date-marks", help="оценки за период")
+    p = sub.add_parser("date-marks", parents=[common], help="оценки за период")
     p.add_argument("--days", type=int, default=30)
     p.add_argument("--from", dest="from_date")
     p.add_argument("--to", dest="to_date")
 
-    p = sub.add_parser("schedule-events", help="события расписания (с ДЗ/оценками)")
+    p = sub.add_parser("schedule-events", parents=[common], help="события расписания (с ДЗ/оценками)")
     p.add_argument("--days", type=int, default=7)
     p.add_argument("--from", dest="from_date")
     p.add_argument("--to", dest="to_date")
 
-    sub.add_parser("all", help="всё сразу (расписание + ДЗ + оценки)")
+    sub.add_parser("all", parents=[common], help="всё сразу (расписание + ДЗ + оценки)")
 
-    p = sub.add_parser("qr-login", help="интерактивный вход по QR-коду Mos ID")
+    p = sub.add_parser("qr-login", parents=[common], help="интерактивный вход по QR-коду Mos ID")
     p.add_argument("--method", default="flash_call", choices=["flash_call", "sms", "email"])
 
-    sub.add_parser("refresh", help="обновить токены")
+    sub.add_parser("refresh", parents=[common], help="обновить токены")
 
     return parser
 
 
 async def _run_cli(args: argparse.Namespace) -> Any:
+    if args.command == "doctor":
+        import mesh_doctor
+
+        argv = ["--json"] if args.json else []
+        if args.skip_network:
+            argv.append("--skip-network")
+        if args.token:
+            argv += ["--token", args.token]
+        return {"doctor_exit_code": mesh_doctor.main(argv)}
+
     client = MeshClient(
         aupd_token=args.token,
         aupd_refresh_token=args.refresh_token,
         student_id=args.student_id,
         session_file=args.session_file,
+        timeout=args.timeout,
     )
     await client.connect()
 
@@ -675,7 +894,17 @@ def main(argv: list[str] | None = None) -> int:
         return 130
     except Exception as exc:  # noqa: BLE001
         print(f"Ошибка: {exc}", file=sys.stderr)
+        hint = error_hint(exc)
+        if hint:
+            print(f"Подсказка: {hint}", file=sys.stderr)
+        print(
+            "Диагностика: python3 mesh_doctor.py",
+            file=sys.stderr,
+        )
         return 1
+
+    if isinstance(result, dict) and "doctor_exit_code" in result:
+        return int(result["doctor_exit_code"])
 
     text = json.dumps(result, ensure_ascii=False, indent=2 if args.pretty else None)
     if args.out:

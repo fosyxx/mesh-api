@@ -1,6 +1,7 @@
 """mesh_daemon.py — автономный демон для МЭШ.
 
-Сам по расписанию обновляет кэш:
+При запуске демон СРАЗУ забирает свежие данные (ДЗ, расписание, оценки) и
+только после этого переходит к работе по расписанию:
   * ДЗ — каждый час (в активные часы)
   * Расписание уроков — раз в день (в указанное время)
   * Оценки — раз в день (в указанное время)
@@ -9,15 +10,19 @@
 Клиент (.apk / браузер) читает кэш мгновенно, без ожидания МЭШ.
 
 Запуск:
-    python mesh_daemon.py
+    python mesh_daemon.py            # демон: стартовая синхронизация + расписание
+    MESH_ONCE=1 python mesh_daemon.py  # только забрать данные один раз и выйти
 
 Переменные окружения (все опциональны, кроме MESH_AUPD_TOKEN):
-    MESH_AUPD_TOKEN            — токен (обязателен)
+    MESH_AUPD_TOKEN            — токен (обязателен, если нет файла сессии)
     MESH_AUPD_REFRESH_TOKEN    — refresh-токен (опционально)
     MESH_STUDENT_ID            — ID ученика (опционально)
+    MESH_SESSION_FILE          — файл сессии (по умолчанию ~/.mesh_session.json)
     MESH_CACHE_DIR             — каталог кэша (по умолчанию ./mesh_cache)
     MESH_LOG_FILE              — файл лога (по умолчанию ./mesh.log)
     MESH_PORT                  — порт HTTP API (по умолчанию 8000)
+    MESH_BIND_HOST             — адрес прослушивания (по умолчанию 0.0.0.0)
+    MESH_TZ                    — часовой пояс расписания (по умолчанию Europe/Moscow)
     MESH_HOMEWORK_INTERVAL_MIN — интервал ДЗ в минутах (по умолчанию 60)
     MESH_LESSONS_HOUR          — час обновления расписания (по умолчанию 6)
     MESH_MARKS_HOUR            — час обновления оценок (по умолчанию 18)
@@ -26,6 +31,11 @@
     MESH_HOMEWORK_DAYS         — на сколько дней вперёд ДЗ (по умолчанию 14)
     MESH_LESSONS_DAYS          — на сколько дней вперёд расписание (по умолчанию 7)
     MESH_MARKS_DAYS            — на сколько дней назад оценки (по умолчанию 30)
+    MESH_RETRY_DELAY_SEC       — пауза между повторами задачи (по умолчанию 60)
+    MESH_PROXY                 — прокси для запросов к МЭШ (напр. http://user:pass@host:port)
+    MESH_TRUST_ENV             — 1: использовать HTTPS_PROXY/NO_PROXY из окружения
+    MESH_STARTUP_CHECK         — 0: отключить проверку связи при старте
+    MESH_ONCE                  — 1: забрать данные один раз и выйти (для cron)
 """
 from __future__ import annotations
 
@@ -37,24 +47,32 @@ import random
 import signal
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
-from mesh_client import MeshClient
+from mesh_client import MeshClient, error_hint
 
 # ---------- загрузка .env ----------
 def _load_dotenv(path: str = ".env") -> None:
-    if not os.path.exists(path):
+    """Прочитать .env из текущей папки и из папки рядом со скриптом."""
+    candidates = [Path(path), Path(__file__).resolve().parent / path]
+    for candidate in candidates:
+        if not candidate.exists():
+            continue
+        try:
+            with open(candidate, encoding="utf-8") as f:
+                for raw in f:
+                    line = raw.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    key, val = line.split("=", 1)
+                    key = key.strip()
+                    val = val.strip().strip('"').strip("'")
+                    if key and key not in os.environ:
+                        os.environ[key] = val
+        except OSError as exc:
+            print(f"Не удалось прочитать {candidate}: {exc}")
         return
-    with open(path, encoding="utf-8") as f:
-        for raw in f:
-            line = raw.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, val = line.split("=", 1)
-            key = key.strip()
-            val = val.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = val
+
 
 _load_dotenv()
 
@@ -65,7 +83,13 @@ if BOT_DIR:
     BOT_DIR = Path(BOT_DIR)
     BOT_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = os.getenv("MESH_LOG_FILE", "./mesh.log")
-PORT = int(os.getenv("PORT", os.getenv("MESH_PORT", "8000")))
+# MESH_PORT имеет приоритет над общим PORT (в PORT часто прописывают порт
+# самого приложения/бота — из-за этого демон молча уезжал на чужой порт)
+PORT = int(os.getenv("MESH_PORT") or os.getenv("PORT") or 8000)
+BIND_HOST = os.getenv("MESH_BIND_HOST", "0.0.0.0")
+SESSION_FILE = Path(os.getenv("MESH_SESSION_FILE", str(Path.home() / ".mesh_session.json")))
+TIMEZONE = os.getenv("MESH_TZ", "Europe/Moscow")
+REQUEST_TIMEOUT = float(os.getenv("MESH_REQUEST_TIMEOUT", "30"))
 
 HOMEWORK_INTERVAL_MIN = int(os.getenv("MESH_HOMEWORK_INTERVAL_MIN", "60"))
 LESSONS_HOUR = int(os.getenv("MESH_LESSONS_HOUR", "6"))
@@ -78,6 +102,15 @@ HOMEWORK_DAYS = int(os.getenv("MESH_HOMEWORK_DAYS", "14"))
 LESSONS_DAYS = int(os.getenv("MESH_LESSONS_DAYS", "7"))
 MARKS_DAYS = int(os.getenv("MESH_MARKS_DAYS", "30"))
 
+RETRY_DELAY_SEC = int(os.getenv("MESH_RETRY_DELAY_SEC", "60"))
+STARTUP_CHECK = (os.getenv("MESH_STARTUP_CHECK", "1") or "1").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+# MESH_ONCE=1 — забрать данные один раз и выйти (удобно для cron/проверки)
+RUN_ONCE = (os.getenv("MESH_ONCE", "0") or "0").strip().lower() in {
+    "1", "true", "yes", "on",
+}
+
 TOKEN = os.getenv("MESH_AUPD_TOKEN")
 REFRESH_TOKEN = os.getenv("MESH_AUPD_REFRESH_TOKEN")
 STUDENT_ID = os.getenv("MESH_STUDENT_ID")
@@ -86,6 +119,40 @@ if STUDENT_ID is not None:
         STUDENT_ID = int(STUDENT_ID)
     except ValueError:
         STUDENT_ID = None
+
+
+def _tzinfo():
+    """Часовой пояс расписания (по умолчанию московское время)."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(TIMEZONE)
+    except Exception:  # noqa: BLE001 - нет tzdata или неверная зона
+        return None
+
+
+TZ = _tzinfo()
+
+
+def _now() -> datetime:
+    return datetime.now(TZ) if TZ is not None else datetime.now()
+
+
+def _parse_dt(value: str) -> datetime:
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None and TZ is not None:
+        dt = dt.replace(tzinfo=TZ)
+    return dt
+
+
+def _session_tokens() -> tuple[str | None, str | None]:
+    """Прочитать токены из файла сессии."""
+    try:
+        data = json.loads(SESSION_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, None
+    return data.get("aupd_token"), data.get("aupd_refresh_token")
+
 
 # ---------- логирование ----------
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
@@ -107,7 +174,9 @@ _last: dict[str, datetime | None] = {
     "marks": None,
     "date_marks": None,
 }
-_offsets: dict[str, int] = {"lessons": 0, "marks": 0, "date": None}
+_offsets: dict[str, Any] = {"lessons": 0, "marks": 0, "date": None}
+# Время последней попытки по каждой задаче (чтобы не долбить API при ошибках)
+_last_attempt: dict[str, datetime] = {}
 
 
 def _load_meta() -> None:
@@ -118,7 +187,7 @@ def _load_meta() -> None:
             for k in _last:
                 v = data.get(k)
                 if v:
-                    _last[k] = datetime.fromisoformat(v)
+                    _last[k] = _parse_dt(v)
             if "offsets" in data:
                 _offsets.update(data["offsets"])
         except Exception as e:
@@ -158,15 +227,129 @@ def _read_cache(name: str) -> Any | None:
         return None
 
 
+# ---------- клиент ----------
+_client: MeshClient | None = None
+
+
+async def _get_client(prefer_session: bool = False) -> MeshClient:
+    """Единый клиент на весь демон.
+
+    Клиент переиспользуется, чтобы обновлённый (ротированный) токен не терялся
+    между задачами: refresh_session() обновляет токены внутри клиента и пишет их
+    в файл сессии, но переменные окружения остаются прежними.
+    """
+    global _client
+    if _client is not None:
+        return _client
+
+    token = TOKEN
+    refresh = REFRESH_TOKEN
+    if prefer_session:
+        session_token, session_refresh = _session_tokens()
+        token = session_token or token
+        refresh = session_refresh or refresh
+
+    client = MeshClient(
+        aupd_token=token,
+        aupd_refresh_token=refresh,
+        student_id=STUDENT_ID,
+        session_file=SESSION_FILE,
+        timeout=REQUEST_TIMEOUT,
+    )
+    await client.connect()
+    if not client.has_token:
+        raise RuntimeError(
+            "Не найден aupd_token. Задайте MESH_AUPD_TOKEN в .env или выполните "
+            "python3 mesh_client.py qr-login"
+        )
+    _client = client
+    return _client
+
+
+async def _reset_client() -> None:
+    global _client
+    if _client is not None:
+        try:
+            await _client.close()
+        except Exception:  # noqa: BLE001
+            pass
+        _client = None
+
+
+def _is_auth_error(exc: BaseException) -> bool:
+    from mosdiary import exceptions as mex
+
+    if isinstance(exc, (mex.TokenExpired, mex.AuthenticationRequiredException)):
+        return True
+    return isinstance(exc, mex.APIHTTPException) and getattr(exc, "status_code", None) == 401
+
+
 # ---------- задачи ----------
-async def _run_with_retry(coro_factory, name: str, retries: int = 3):
+# Блокировки не дают одной и той же задаче выполняться дважды одновременно
+# (например, первичное наполнение кэша и планировщик).
+_job_locks: dict[str, asyncio.Lock] = {
+    "homework": asyncio.Lock(),
+    "lessons": asyncio.Lock(),
+    "marks": asyncio.Lock(),
+}
+
+
+async def _run_with_retry(
+    coro_factory: Callable[[], Awaitable[Any]],
+    name: str,
+    retries: int = 3,
+):
     """Запуск задачи с повторами."""
-    delay = 300  # 5 минут
+    delay = RETRY_DELAY_SEC
     for attempt in range(1, retries + 1):
         try:
             return await coro_factory()
         except Exception as e:
-            log.warning("%s: попытка %d/%d не удалась: %s", name, attempt, retries, e)
+            hint = error_hint(e)
+            log.warning(
+                "%s: попытка %d/%d не удалась: %s%s",
+                name, attempt, retries, e, f" — {hint}" if hint else "",
+            )
+            if attempt < retries:
+                await asyncio.sleep(delay)
+                delay *= 2
+            else:
+                raise
+
+
+async def _fetch(
+    name: str,
+    action: Callable[[MeshClient], Awaitable[Any]],
+    retries: int = 3,
+) -> Any:
+    """Запрос к API с повторами и автопереподключением по файлу сессии.
+
+    Если токен из окружения отклонён (401), а в файле сессии лежит другой,
+    демон переключается на него сразу, не тратя время на повторы.
+    """
+    client = await _get_client()
+    delay = RETRY_DELAY_SEC
+    switched = False
+    for attempt in range(1, retries + 1):
+        try:
+            return await action(client)
+        except Exception as exc:
+            if _is_auth_error(exc) and not switched:
+                session_token, _ = _session_tokens()
+                if session_token and session_token != client.aupd_token:
+                    log.warning(
+                        "%s: токен из окружения отклонён, переключаюсь на токен из %s",
+                        name, SESSION_FILE,
+                    )
+                    await _reset_client()
+                    client = await _get_client(prefer_session=True)
+                    switched = True
+                    continue
+            hint = error_hint(exc)
+            log.warning(
+                "%s: попытка %d/%d не удалась: %s%s",
+                name, attempt, retries, exc, f" — {hint}" if hint else "",
+            )
             if attempt < retries:
                 await asyncio.sleep(delay)
                 delay *= 2
@@ -176,77 +359,66 @@ async def _run_with_retry(coro_factory, name: str, retries: int = 3):
 
 async def job_homework() -> None:
     global _last
-    log.info("Обновление ДЗ...")
-    async with MeshClient(
-        aupd_token=TOKEN,
-        aupd_refresh_token=REFRESH_TOKEN,
-        student_id=STUDENT_ID,
-    ) as mesh:
-        data = await _run_with_retry(
-            lambda: mesh.get_homework(days=HOMEWORK_DAYS),
-            "homework",
-        )
-    _save_cache("homework.json", data)
-    _last["homework"] = datetime.now()
-    _save_meta()
-    log.info("ДЗ обновлено: %d записей", len(data) if isinstance(data, list) else 0)
+    async with _job_locks["homework"]:
+        log.info("Обновление ДЗ...")
+        data = await _fetch("homework", lambda c: c.get_homework(days=HOMEWORK_DAYS))
+        _save_cache("homework.json", data)
+        _last["homework"] = _now()
+        _save_meta()
+        log.info("ДЗ обновлено: %d записей", len(data) if isinstance(data, list) else 0)
 
 
 async def job_lessons() -> None:
     global _last
-    log.info("Обновление расписания...")
-    async with MeshClient(
-        aupd_token=TOKEN,
-        aupd_refresh_token=REFRESH_TOKEN,
-        student_id=STUDENT_ID,
-    ) as mesh:
-        data = await _run_with_retry(
-            lambda: mesh.get_lessons(days=LESSONS_DAYS),
-            "lessons",
-        )
-    _save_cache("lessons.json", data)
-    _last["lessons"] = datetime.now()
-    _save_meta()
-    log.info("Расписание обновлено: %d дней", len(data) if isinstance(data, list) else 0)
+    async with _job_locks["lessons"]:
+        log.info("Обновление расписания...")
+        data = await _fetch("lessons", lambda c: c.get_lessons(days=LESSONS_DAYS))
+        _save_cache("lessons.json", data)
+        _last["lessons"] = _now()
+        _save_meta()
+        log.info("Расписание обновлено: %d дней", len(data) if isinstance(data, list) else 0)
 
 
 async def job_marks() -> None:
     global _last
-    log.info("Обновление оценок...")
-    async with MeshClient(
-        aupd_token=TOKEN,
-        aupd_refresh_token=REFRESH_TOKEN,
-        student_id=STUDENT_ID,
-    ) as mesh:
-        marks = await _run_with_retry(lambda: mesh.get_marks(), "marks")
-        date_marks = await _run_with_retry(
-            lambda: mesh.get_date_marks(days=MARKS_DAYS), "date_marks"
+    async with _job_locks["marks"]:
+        log.info("Обновление оценок...")
+        marks = await _fetch("marks", lambda c: c.get_marks())
+        date_marks = await _fetch("date_marks", lambda c: c.get_date_marks(days=MARKS_DAYS))
+        _save_cache("marks.json", marks)
+        _save_cache("date_marks.json", date_marks)
+        _last["marks"] = _now()
+        _last["date_marks"] = _now()
+        _save_meta()
+        log.info(
+            "Оценки обновлены: предметов %d, записей за период %d",
+            len(marks) if isinstance(marks, list) else 0,
+            len(date_marks) if isinstance(date_marks, list) else 0,
         )
-    _save_cache("marks.json", marks)
-    _save_cache("date_marks.json", date_marks)
-    _last["marks"] = datetime.now()
-    _last["date_marks"] = datetime.now()
-    _save_meta()
-    log.info("Оценки обновлены")
 
 
 async def _maybe_run(name: str, coro, last_key: str, condition: bool) -> None:
     if not condition:
         return
     last = _last.get(last_key)
-    if last is not None and (datetime.now() - last).total_seconds() < 60:
+    if last is not None and (_now() - last).total_seconds() < 60:
         return  # защита от двойного запуска
+    attempted = _last_attempt.get(last_key)
+    if attempted is not None and (_now() - attempted).total_seconds() < RETRY_DELAY_SEC:
+        return  # недавно пробовали и не вышло — не стучим в стену
+    _last_attempt[last_key] = _now()
     try:
         await coro()
     except Exception as e:
-        log.error("Задача %s завершилась с ошибкой: %s", name, e)
+        hint = error_hint(e)
+        log.error("Задача %s завершилась с ошибкой: %s%s", name, e, f" — {hint}" if hint else "")
 
 
 # ---------- планировщик ----------
 async def scheduler() -> None:
     log.info("Планировщик запущен")
     while True:
-        now = datetime.now()
+        now = _now()
         hour = now.hour
 
         # Случайный offset для разовых задач (генерируется раз в день)
@@ -345,42 +517,110 @@ async def api_all() -> dict[str, Any]:
 
 
 # ---------- main ----------
+async def _startup_check() -> None:
+    """Проверить связь с МЭШ при старте, чтобы ошибка была видна сразу."""
+    try:
+        client = await _get_client()
+        await client.get_base_info()
+        log.info("Проверка связи с МЭШ: ок")
+    except Exception as e:
+        hint = error_hint(e)
+        log.error(
+            "Проверка связи с МЭШ не удалась: %s%s",
+            e, f" — {hint}" if hint else "",
+        )
+
+
+async def _initial_sync() -> None:
+    """Стартовая синхронизация.
+
+    Сразу после запуска демон ВСЕГДА пытается забрать свежие данные
+    (ДЗ, расписание, оценки) — независимо от того, есть ли уже кэш.
+    Только после этого включается работа по расписанию.
+    """
+    log.info("Стартовая синхронизация: забираю ДЗ, расписание и оценки...")
+    jobs = (
+        ("ДЗ", job_homework),
+        ("расписание", job_lessons),
+        ("оценки", job_marks),
+    )
+    for name, job in jobs:
+        try:
+            await job()
+        except Exception as e:
+            hint = error_hint(e)
+            log.error(
+                "Стартовая синхронизация (%s) не удалась: %s%s",
+                name, e, f" — {hint}" if hint else "",
+            )
+            await asyncio.sleep(1)
+    files = ", ".join(
+        f"{p.name} ({p.stat().st_size} Б)"
+        for p in sorted(CACHE_DIR.glob("*.json"))
+        if p.is_file()
+    )
+    log.info("Стартовая синхронизация завершена. Файлы кэша: %s", files or "нет")
+    log.info("Перехожу к работе по расписанию")
+
+
+def _port_is_free(host: str, port: int) -> bool:
+    """Проверить, что порт не занят (иначе демон молча умирает на старте)."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError:
+            return False
+    return True
+
+
 async def main() -> None:
-    if not TOKEN:
-        log.error("MESH_AUPD_TOKEN не задан. Завершение.")
-        return
+    session_token, _ = _session_tokens()
+    if not TOKEN and not session_token:
+        log.error(
+            "Не найден aupd_token. Задайте MESH_AUPD_TOKEN в .env или выполните "
+            "python3 mesh_client.py qr-login"
+        )
+        raise SystemExit(1)
 
     _load_meta()
-    log.info("Демон МЭШ запущен. Кэш: %s", CACHE_DIR)
+    log.info(
+        "Демон МЭШ запущен. Кэш: %s, порт: %d, часовой пояс: %s, файл сессии: %s",
+        CACHE_DIR, PORT, TIMEZONE, SESSION_FILE,
+    )
 
-    # Первый запуск: если кэша нет — обновить сразу
-    if _read_cache("homework.json") is None:
-        log.info("Кэша ДЗ нет — первичное обновление")
-        try:
-            await job_homework()
-        except Exception as e:
-            log.error("Первичное обновление ДЗ не удалось: %s", e)
-    if _read_cache("lessons.json") is None:
-        try:
-            await job_lessons()
-        except Exception as e:
-            log.error("Первичное обновление расписания не удалось: %s", e)
-    if _read_cache("marks.json") is None:
-        try:
-            await job_marks()
-        except Exception as e:
-            log.error("Первичное обновление оценок не удалось: %s", e)
+    if not _port_is_free(BIND_HOST, PORT):
+        log.error(
+            "Порт %d уже занят (другой процесс?). Укажите другой порт: MESH_PORT=8080",
+            PORT,
+        )
+        raise SystemExit(1)
 
-    # HTTP сервер
+    if STARTUP_CHECK:
+        await _startup_check()
+
+    # HTTP сервер поднимаем первым, чтобы кэш был доступен клиенту сразу,
+    # пока идёт стартовая синхронизация
     import uvicorn
 
-    config = uvicorn.Config(app, host="0.0.0.0", port=PORT, log_level="warning")
+    config = uvicorn.Config(app, host=BIND_HOST, port=PORT, log_level="warning")
     server = uvicorn.Server(config)
+    server_task = asyncio.create_task(server.serve())
+    await asyncio.sleep(0.3)
+    log.info("HTTP API слушает %s:%d (/health, /status, /all)", BIND_HOST, PORT)
 
-    await asyncio.gather(
-        scheduler(),
-        server.serve(),
-    )
+    # Сначала забираем данные, и только потом переходим к расписанию
+    await _initial_sync()
+
+    if RUN_ONCE:
+        log.info("Режим MESH_ONCE=1: разовая синхронизация выполнена, выхожу")
+        server.should_exit = True
+        await server_task
+        return
+
+    await asyncio.gather(scheduler(), server_task)
 
 
 def _handle_signal(sig, frame):
@@ -393,5 +633,14 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _handle_signal)
     try:
         asyncio.run(main())
-    except (KeyboardInterrupt, SystemExit):
+    except KeyboardInterrupt:
         log.info("Демон остановлен")
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        if code:
+            log.error("Демон завершился с кодом %d", code)
+        raise SystemExit(code)
+    except Exception:
+        # Никогда не падать молча: полный трейсбек в лог
+        log.exception("Непредвиденная ошибка в демоне — работа остановлена")
+        raise SystemExit(1)
