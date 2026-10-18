@@ -44,11 +44,14 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
+import traceback
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
+from urllib.parse import quote, unquote
 
 try:
     from mosdiary import MOSDiaryClient
@@ -75,13 +78,153 @@ DEFAULT_USER_AGENT = (
 # возвращает строку вместо пары токенов — с ними этот код несовместим.
 MOSDIARY_MIN_VERSION = (0, 3, 2)
 
-# Прокси для запросов к МЭШ. aiohttp (который использует mosdiary) по умолчанию
-# игнорирует переменные *_PROXY, поэтому прокси задаётся явно через MESH_PROXY.
-PROXY = (os.getenv("MESH_PROXY") or "").strip() or None
-# MESH_TRUST_ENV=1 — разрешить aiohttp использовать HTTPS_PROXY/NO_PROXY из окружения.
-TRUST_ENV = (os.getenv("MESH_TRUST_ENV") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _proxy() -> str | None:
+    """Прокси для запросов к МЭШ (MESH_PROXY).
+
+    aiohttp (который использует mosdiary) по умолчанию игнорирует переменные
+    *_PROXY, поэтому прокси задаётся явно. Значение читается в момент
+    использования, а не при импорте: иначе прокси из .env терялся, если .env
+    загружался уже после `import mesh_client`.
+    """
+    return (os.getenv("MESH_PROXY") or "").strip() or None
+
+
+def _trust_env() -> bool:
+    """MESH_TRUST_ENV=1 — разрешить aiohttp использовать HTTPS_PROXY/NO_PROXY из окружения."""
+    return (os.getenv("MESH_TRUST_ENV") or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def load_dotenv(path: str = ".env") -> Path | None:
+    """Прочитать .env (текущая папка → папка скрипта) в os.environ.
+
+    Уже заданные переменные окружения не перезаписываются. Поддерживаются
+    строки вида `KEY=value`, `export KEY=value` и значения в кавычках.
+    Возвращает путь к прочитанному файлу или None.
+    """
+    for candidate in (Path(path), Path(__file__).resolve().parent / path):
+        if not candidate.is_file():
+            continue
+        try:
+            text = candidate.read_text(encoding="utf-8")
+        except OSError as exc:
+            print(f"Не удалось прочитать {candidate}: {exc}", file=sys.stderr)
+            continue
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export "):].lstrip()
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                value = value[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = value
+        return candidate
+    return None
 
 log = logging.getLogger("mesh_client")
+
+
+# ---------- защита секретов в логах и сообщениях об ошибках ----------
+#
+# aiohttp кладёт в текст исключения полный URL прокси ВМЕСТЕ с паролем, например:
+#   ClientHttpProxyError: 407, message='Proxy Authentication Required',
+#   url='http://user:pass@host:port'
+# а traceback из log.exception() попадает в mesh.log и в journald. Поэтому всё,
+# что уходит в лог или в stderr, пропускается через scrub_secrets().
+
+_SECRETS: set[str] = set()
+_MIN_SECRET_LEN = 4
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s'\"<>@]*@")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]{5,}\.[A-Za-z0-9_\-]*")
+_BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}")
+_COOKIE_RE = re.compile(r"(?i)\b(aupd_(?:refresh_)?token\s*[=:]\s*)[^\s;,'\"]+")
+# urllib/yarl при кривом адресе прокси пишут в ошибку кусок пароля: «...as 'w'»
+_PORT_ERR_RE = re.compile(r"(Port could not be cast to integer value as )'[^']*'")
+_PROXY_ENV_VARS = (
+    "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
+)
+
+
+def _secret_variants(value: str) -> set[str]:
+    """Значение в «сыром», url-кодированном и раскодированном виде."""
+    value = value.strip()
+    return {v for v in (value, quote(value, safe=""), unquote(value)) if len(v) >= _MIN_SECRET_LEN}
+
+
+def register_secret(value: str | None) -> None:
+    """Запомнить значение, которое нельзя печатать (токен, пароль прокси)."""
+    if value and isinstance(value, str):
+        _SECRETS.update(_secret_variants(value))
+
+
+def _proxy_userinfo(url: str | None) -> list[str]:
+    """Логин и пароль из URL прокси (в том виде, как записаны в URL)."""
+    if not url:
+        return []
+    rest = url.split("://", 1)[-1]
+    userinfo, sep, _host = rest.rpartition("@")
+    if not sep:
+        return []
+    user, _, password = userinfo.partition(":")
+    return [part for part in (user, password) if part]
+
+
+def _all_secrets() -> list[str]:
+    values = set(_SECRETS)
+    for token in (_env_token(), _env_refresh_token()):
+        if token:
+            values |= _secret_variants(token)
+    for url in (_proxy(), *(os.getenv(name) for name in _PROXY_ENV_VARS)):
+        for part in _proxy_userinfo(url):
+            values |= _secret_variants(part)
+    # длинные первыми — чтобы короткий секрет не «съел» часть длинного
+    return sorted(values, key=len, reverse=True)
+
+
+def scrub_secrets(text: Any) -> str:
+    """Убрать из строки токены, пароли прокси и логины в URL."""
+    text = str(text)
+    if not text:
+        return text
+    for secret in _all_secrets():
+        if secret in text:
+            text = text.replace(secret, "***")
+    text = _URL_USERINFO_RE.sub(r"\1***:***@", text)
+    text = _JWT_RE.sub("<jwt скрыт>", text)
+    text = _BEARER_RE.sub(r"\1***", text)
+    text = _COOKIE_RE.sub(r"\1***", text)
+    text = _PORT_ERR_RE.sub(r"\1'***'", text)
+    return text
+
+
+class SecretFilter(logging.Filter):
+    """Фильтр логов: вырезает секреты из сообщения и из traceback."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            record.msg = scrub_secrets(record.getMessage())
+            record.args = ()
+            if record.exc_info and not record.exc_text:
+                record.exc_text = "".join(traceback.format_exception(*record.exc_info)).rstrip()
+            if record.exc_text:
+                record.exc_text = scrub_secrets(record.exc_text)
+            if record.stack_info:
+                record.stack_info = scrub_secrets(record.stack_info)
+        except Exception:  # noqa: BLE001 — из-за фильтра логирование падать не должно
+            pass
+        return True
+
+
+def install_secret_filter() -> None:
+    """Повесить SecretFilter на все обработчики корневого логгера (файл, консоль)."""
+    for handler in logging.getLogger().handlers:
+        if not any(isinstance(f, SecretFilter) for f in handler.filters):
+            handler.addFilter(SecretFilter())
 
 
 def _parse_version(raw: str) -> tuple[int, ...]:
@@ -136,7 +279,7 @@ def _build_mosdiary_client(**kwargs: Any) -> "MOSDiaryClient":
             "Подробности:  python3 mesh_doctor.py"
         )
 
-    if not PROXY and not TRUST_ENV:
+    if not _proxy() and not _trust_env():
         return MOSDiaryClient(**accepted)
     return _ProxiedMOSDiaryClient(**accepted)
 
@@ -157,7 +300,8 @@ class _ProxiedMOSDiaryClient(MOSDiaryClient):
 
             headers = {"User-Agent": self.user_agent} if self.user_agent is not None else None
             connector = None
-            if PROXY and _is_socks_proxy(PROXY):
+            proxy = _proxy()
+            if proxy and _is_socks_proxy(proxy):
                 try:
                     from aiohttp_socks import ProxyConnector
                 except ImportError as exc:  # pragma: no cover
@@ -165,15 +309,16 @@ class _ProxiedMOSDiaryClient(MOSDiaryClient):
                         "Для socks5-прокси нужен пакет aiohttp-socks: "
                         "pip install aiohttp-socks"
                     ) from exc
-                connector = ProxyConnector.from_url(PROXY)
+                connector = ProxyConnector.from_url(proxy)
             self._session = ClientSession(
-                headers=headers, trust_env=TRUST_ENV, connector=connector
+                headers=headers, trust_env=_trust_env(), connector=connector
             )
         return self._session
 
     async def _send_request(self, method, endpoint, *args, **kwargs):  # type: ignore[override]
-        if PROXY and not _is_socks_proxy(PROXY) and not kwargs.get("proxy"):
-            kwargs["proxy"] = PROXY
+        proxy = _proxy()
+        if proxy and not _is_socks_proxy(proxy) and not kwargs.get("proxy"):
+            kwargs["proxy"] = proxy
         return await super()._send_request(method, endpoint, *args, **kwargs)
 
 
@@ -227,9 +372,95 @@ def _default_range(days: int) -> tuple[date, date]:
     return today, today + timedelta(days=days)
 
 
+def _exception_chain(exc: BaseException):
+    """Само исключение и все его причины (__cause__/__context__)."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        yield exc
+        exc = exc.__cause__ or exc.__context__
+
+
+def is_proxy_config_error(exc: BaseException) -> bool:
+    """Ошибка в настройке прокси (407 или неразбираемый адрес): повторы бессмысленны."""
+    try:
+        from aiohttp import ClientHttpProxyError
+    except ImportError:  # pragma: no cover
+        ClientHttpProxyError = ()  # type: ignore[assignment]
+    for err in _exception_chain(exc):
+        if (
+            ClientHttpProxyError
+            and isinstance(err, ClientHttpProxyError)
+            and getattr(err, "status", None) == 407
+        ):
+            return True
+        if _proxy() and (
+            type(err).__name__ == "InvalidURL"
+            or (isinstance(err, ValueError) and "Port could not be cast" in str(err))
+        ):
+            return True
+    return False
+
+
+def _proxy_error_hint(exc: BaseException) -> str | None:
+    """Подсказка, если запрос упал на прокси (mosdiary прячет это за общим текстом)."""
+    try:
+        from aiohttp import ClientHttpProxyError, ClientProxyConnectionError
+    except ImportError:  # pragma: no cover
+        ClientHttpProxyError = ClientProxyConnectionError = ()  # type: ignore[assignment]
+
+    for err in _exception_chain(exc):
+        if ClientHttpProxyError and isinstance(err, ClientHttpProxyError):
+            status = getattr(err, "status", None)
+            if status == 407:
+                return (
+                    "Прокси отклонил авторизацию (407 Proxy Authentication Required). "
+                    "Проверьте логин и пароль в MESH_PROXY=http://логин:пароль@хост:порт. "
+                    "Если в пароле есть символы @ : / # ? % — запишите их как "
+                    "%40 %3A %2F %23 %3F %25. Если провайдер выдаёт доступ по IP — "
+                    "добавьте IP этого сервера в белый список в кабинете прокси. "
+                    "Проверка: python3 mesh_doctor.py"
+                )
+            if status == 403:
+                return (
+                    "Прокси запретил подключение к school.mos.ru:443 (403). Часто так "
+                    "бывает на тарифах, где открыт только часть сайтов, или при блокировке "
+                    "по стране. Проверьте тариф/страну прокси: python3 mesh_doctor.py"
+                )
+            return (
+                f"Прокси ответил {status} на запрос соединения с МЭШ — он не смог "
+                "достучаться до school.mos.ru:443. Нужен прокси с российским IP: "
+                "python3 mesh_doctor.py"
+            )
+        if ClientProxyConnectionError and isinstance(err, ClientProxyConnectionError):
+            return (
+                "Не удалось подключиться к самому прокси: неверные адрес/порт в MESH_PROXY "
+                "или прокси выключен. Проверка: python3 mesh_doctor.py"
+            )
+        if _proxy() and (
+            type(err).__name__ == "InvalidURL"
+            or (isinstance(err, ValueError) and "Port could not be cast" in str(err))
+        ):
+            return (
+                "Адрес прокси в MESH_PROXY разобран неверно — спецсимволы в логине и "
+                "пароле нужно кодировать: @ → %40, : → %3A, / → %2F, # → %23, ? → %3F, "
+                "% → %25. Проверка: python3 mesh_doctor.py"
+            )
+        if type(err).__module__.startswith("python_socks"):
+            return (
+                f"Ошибка SOCKS-прокси ({type(err).__name__}): проверьте адрес, порт, "
+                "логин и пароль в MESH_PROXY. Проверка: python3 mesh_doctor.py"
+            )
+    return None
+
+
 def error_hint(exc: BaseException) -> str | None:
     """Человекочитаемая подсказка по типичным ошибкам mosdiary."""
     from mosdiary import exceptions as mex
+
+    proxy_hint = _proxy_error_hint(exc)
+    if proxy_hint:
+        return proxy_hint
 
     if isinstance(exc, mex.APIHTTPException):
         status = getattr(exc, "status_code", None)
@@ -256,10 +487,22 @@ def error_hint(exc: BaseException) -> str | None:
             "Не задан aupd_token. Задайте MESH_AUPD_TOKEN или выполните "
             "python3 mesh_client.py qr-login"
         )
+    via_proxy = (
+        " Запросы идут через прокси — он должен быть с российским IP и пропускать "
+        "school.mos.ru:443."
+        if _proxy()
+        else ""
+    )
     if isinstance(exc, mex.APITimeoutException):
-        return "Таймаут обращения к МЭШ. Проверьте доступность school.mos.ru: python3 mesh_doctor.py"
+        return (
+            "Таймаут обращения к МЭШ. Проверьте доступность school.mos.ru: "
+            "python3 mesh_doctor.py" + via_proxy
+        )
     if isinstance(exc, mex.APIConnectionException):
-        return "Не удалось соединиться с МЭШ. Проверьте сеть и прокси: python3 mesh_doctor.py"
+        return (
+            "Не удалось соединиться с МЭШ. Проверьте сеть и прокси: "
+            "python3 mesh_doctor.py" + via_proxy
+        )
     if isinstance(exc, mex.InvalidResponseException):
         return (
             "Ответ МЭШ не является JSON — чаще всего это антибот-заглушка вместо API. "
@@ -317,6 +560,8 @@ class MeshClient:
             aupd_token = _env_token()
         if aupd_refresh_token is None:
             aupd_refresh_token = _env_refresh_token()
+        register_secret(aupd_token)
+        register_secret(aupd_refresh_token)
 
         self._client = _build_mosdiary_client(
             aupd_token=aupd_token,
@@ -411,6 +656,8 @@ class MeshClient:
         self._client.aupd_token = aupd
         if refresh:
             self._client.aupd_refresh_token = refresh
+        register_secret(aupd)
+        register_secret(refresh)
         self.save_session()
         return aupd, refresh
 
@@ -438,6 +685,8 @@ class MeshClient:
         )
         self._client.aupd_token = aupd
         self._client.aupd_refresh_token = refresh
+        register_secret(aupd)
+        register_secret(refresh)
         await self._ensure_student()
         if save:
             self.save_session()
@@ -886,6 +1135,7 @@ async def _run_cli(args: argparse.Namespace) -> Any:
 
 
 def main(argv: list[str] | None = None) -> int:
+    load_dotenv()  # MESH_PROXY, MESH_AUPD_TOKEN и др. из .env (как у демона)
     parser = _build_parser()
     args = parser.parse_args(argv)
     try:
@@ -893,7 +1143,7 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         return 130
     except Exception as exc:  # noqa: BLE001
-        print(f"Ошибка: {exc}", file=sys.stderr)
+        print(f"Ошибка: {scrub_secrets(exc)}", file=sys.stderr)
         hint = error_hint(exc)
         if hint:
             print(f"Подсказка: {hint}", file=sys.stderr)

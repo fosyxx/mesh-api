@@ -49,32 +49,16 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from mesh_client import MeshClient, error_hint
+from mesh_client import (
+    MeshClient,
+    error_hint,
+    install_secret_filter,
+    is_proxy_config_error,
+    load_dotenv,
+)
 
 # ---------- загрузка .env ----------
-def _load_dotenv(path: str = ".env") -> None:
-    """Прочитать .env из текущей папки и из папки рядом со скриптом."""
-    candidates = [Path(path), Path(__file__).resolve().parent / path]
-    for candidate in candidates:
-        if not candidate.exists():
-            continue
-        try:
-            with open(candidate, encoding="utf-8") as f:
-                for raw in f:
-                    line = raw.strip()
-                    if not line or line.startswith("#") or "=" not in line:
-                        continue
-                    key, val = line.split("=", 1)
-                    key = key.strip()
-                    val = val.strip().strip('"').strip("'")
-                    if key and key not in os.environ:
-                        os.environ[key] = val
-        except OSError as exc:
-            print(f"Не удалось прочитать {candidate}: {exc}")
-        return
-
-
-_load_dotenv()
+load_dotenv()  # общий загрузчик из mesh_client: тот же .env видит и CLI, и доктор
 
 # ---------- конфиг ----------
 CACHE_DIR = Path(os.getenv("MESH_CACHE_DIR", "./mesh_cache"))
@@ -164,6 +148,7 @@ logging.basicConfig(
         logging.StreamHandler(),
     ],
 )
+install_secret_filter()  # токены и пароль прокси не должны попадать в mesh.log и journald
 log = logging.getLogger("mesh_daemon")
 
 # ---------- состояние ----------
@@ -294,29 +279,6 @@ _job_locks: dict[str, asyncio.Lock] = {
 }
 
 
-async def _run_with_retry(
-    coro_factory: Callable[[], Awaitable[Any]],
-    name: str,
-    retries: int = 3,
-):
-    """Запуск задачи с повторами."""
-    delay = RETRY_DELAY_SEC
-    for attempt in range(1, retries + 1):
-        try:
-            return await coro_factory()
-        except Exception as e:
-            hint = error_hint(e)
-            log.warning(
-                "%s: попытка %d/%d не удалась: %s%s",
-                name, attempt, retries, e, f" — {hint}" if hint else "",
-            )
-            if attempt < retries:
-                await asyncio.sleep(delay)
-                delay *= 2
-            else:
-                raise
-
-
 async def _fetch(
     name: str,
     action: Callable[[MeshClient], Awaitable[Any]],
@@ -350,6 +312,10 @@ async def _fetch(
                 "%s: попытка %d/%d не удалась: %s%s",
                 name, attempt, retries, exc, f" — {hint}" if hint else "",
             )
+            if is_proxy_config_error(exc):
+                # 407 / кривой адрес прокси: с десятой попытки ничего не изменится, а
+                # серия неверных логинов у провайдера прокси может кончиться блокировкой
+                raise
             if attempt < retries:
                 await asyncio.sleep(delay)
                 delay *= 2
@@ -553,6 +519,12 @@ async def _initial_sync() -> None:
                 "Стартовая синхронизация (%s) не удалась: %s%s",
                 name, e, f" — {hint}" if hint else "",
             )
+            if is_proxy_config_error(e):
+                log.error(
+                    "Ошибка настройки прокси (MESH_PROXY) — остальные запросы стартовой "
+                    "синхронизации пропускаю, они упадут так же"
+                )
+                break
             await asyncio.sleep(1)
     files = ", ".join(
         f"{p.name} ({p.stat().st_size} Б)"
