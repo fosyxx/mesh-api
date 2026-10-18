@@ -431,27 +431,42 @@ def parse_proxy(proxy_url: str) -> tuple[str, int] | None:
     return match.group(1), int(match.group(2) or default_port)
 
 
-def read_token(explicit: str | None, env_values: dict[str, str] | None = None) -> tuple[str | None, str]:
-    """Найти токен: явный аргумент -> env -> .env -> файл сессии."""
-    if explicit:
-        return explicit.strip(), "аргумент --token"
-    for name in ("MESH_AUPD_TOKEN", "AUPD_TOKEN", "MOSDIARY_TOKEN"):
+_ACCESS_NAMES = ("MESH_AUPD_TOKEN", "AUPD_TOKEN", "MOSDIARY_TOKEN")
+_REFRESH_NAMES = ("MESH_AUPD_REFRESH_TOKEN", "AUPD_REFRESH_TOKEN")
+
+
+class TokenChoice(NamedTuple):
+    access_raw: str | None
+    access_source: str
+    refresh_raw: str | None
+    refresh_source: str
+    note: str  # какой источник выбран и почему ("" — если выбирать было не из чего)
+    stale_other: bool  # во втором источнике лежат другие (более старые) токены
+
+
+def _env_lookup(names: tuple[str, ...], env_values: dict[str, str] | None) -> tuple[str | None, str]:
+    """Значение из переменных окружения, затем из .env: (значение, источник)."""
+    for name in names:
         value = os.getenv(name)
         if value and value.strip():
             return value.strip(), f"переменная {name}"
-    for name in ("MESH_AUPD_TOKEN", "AUPD_TOKEN", "MOSDIARY_TOKEN"):
+    for name in names:
         value = (env_values or {}).get(name)
         if value and value.strip():
             return value.strip(), f"файл .env ({name})"
+    return None, ""
+
+
+def read_session_tokens() -> tuple[str | None, str | None, Path]:
+    """(access, refresh, путь) из файла сессии."""
     session = Path(os.getenv("MESH_SESSION_FILE", str(Path.home() / ".mesh_session.json")))
     try:
         data = json.loads(session.read_text(encoding="utf-8"))
-        token = data.get("aupd_token")
-        if token:
-            return str(token), f"файл {session}"
-    except (OSError, ValueError):
-        pass
-    return None, ""
+        access = str(data.get("aupd_token") or "") or None
+        refresh = str(data.get("aupd_refresh_token") or "") or None
+        return access, refresh, session
+    except (OSError, ValueError, AttributeError):
+        return None, None, session
 
 
 def cookie_value(text: str | None, name: str) -> str | None:
@@ -474,26 +489,55 @@ def clean_token(value: str | None, cookie: str = "aupd_token") -> str | None:
     return text or None
 
 
-def read_refresh_token(env_values: dict[str, str] | None = None) -> tuple[str | None, str]:
-    """Найти refresh-токен: env -> .env -> файл сессии."""
-    names = ("MESH_AUPD_REFRESH_TOKEN", "AUPD_REFRESH_TOKEN")
-    for name in names:
-        value = os.getenv(name)
-        if value and value.strip():
-            return value.strip(), f"переменная {name}"
-    for name in names:
-        value = (env_values or {}).get(name)
-        if value and value.strip():
-            return value.strip(), f"файл .env ({name})"
-    session = Path(os.getenv("MESH_SESSION_FILE", str(Path.home() / ".mesh_session.json")))
-    try:
-        data = json.loads(session.read_text(encoding="utf-8"))
-        token = data.get("aupd_refresh_token")
-        if token:
-            return str(token), f"файл {session}"
-    except (OSError, ValueError, AttributeError):
-        pass
-    return None, ""
+def _token_stamp(raw: str | None, cookie: str = "aupd_token") -> float:
+    """Метка свежести токена: exp (или iat) из JWT, 0 — если это не JWT."""
+    info = inspect_token(raw, cookie)
+    return float(info.expires or info.issued or 0.0) if info.kind == "jwt" else 0.0
+
+
+def choose_tokens(explicit: str | None, env_values: dict[str, str] | None) -> TokenChoice:
+    """Выбрать токены ТАК ЖЕ, как это делает демон.
+
+    Если токены есть и в .env/окружении, и в файле сессии, берётся пара, где токен свежее
+    (по сроку exp); если сравнить нельзя — файл сессии. После `qr-login` и автообновления
+    свежая пара лежит именно в файле сессии, а строки в .env устаревают.
+    """
+    env_access, env_access_src = _env_lookup(_ACCESS_NAMES, env_values)
+    env_refresh, env_refresh_src = _env_lookup(_REFRESH_NAMES, env_values)
+    if not env_refresh:  # в поле access могли вставить целую строку Cookie — refresh берём из неё
+        extracted = cookie_value(env_access, "aupd_refresh_token")
+        if extracted:
+            env_refresh, env_refresh_src = extracted, f"{env_access_src}, строка Cookie"
+    ses_access, ses_refresh, ses_path = read_session_tokens()
+    ses_refresh_src = f"файл {ses_path}"
+
+    if explicit:
+        refresh, refresh_src = cookie_value(explicit, "aupd_refresh_token"), "аргумент --token"
+        if not refresh:
+            refresh, refresh_src = env_refresh or ses_refresh, (
+                env_refresh_src if env_refresh else ses_refresh_src
+            )
+        return TokenChoice(explicit.strip(), "аргумент --token", refresh, refresh_src, "", False)
+
+    use_session = False
+    stale_other = False
+    note = ""
+    if ses_access and env_access:
+        if clean_token(ses_access) == clean_token(env_access):
+            use_session = False  # один и тот же токен
+        else:
+            use_session = _token_stamp(env_access) <= _token_stamp(ses_access)
+            stale_other = True
+            note = (
+                "токены взяты из файла сессии: они свежее, чем в .env"
+                if use_session
+                else "токены взяты из .env: они свежее, чем в файле сессии"
+            )
+    elif ses_access and not env_access:
+        use_session = True
+    if use_session:
+        return TokenChoice(ses_access, f"файл {ses_path}", ses_refresh, ses_refresh_src, note, stale_other)
+    return TokenChoice(env_access, env_access_src, env_refresh, env_refresh_src, note, stale_other)
 
 
 # --- анализ токена: локально, без сети, без раскрытия содержимого ---------------
@@ -918,6 +962,23 @@ def check_packages(doc: Doctor) -> None:
             doc.info(f"{var}={os.environ[var]}")
 
 
+def session_write_problem(session: Path) -> str | None:
+    """Почему обновлённые токены не удастся записать в файл сессии (None — всё в порядке)."""
+    try:
+        if session.exists():
+            if not os.access(session, os.W_OK):
+                return f"нет прав на запись в файл {session}"
+            return None  # файл доступен для записи — клиент запишет хотя бы напрямую
+        directory = session.parent
+        while not directory.exists() and directory != directory.parent:
+            directory = directory.parent
+        if not os.access(directory, os.W_OK | os.X_OK):
+            return f"нет прав на запись в каталог {directory}"
+    except OSError as exc:
+        return str(exc)
+    return None
+
+
 def check_config(
     doc: Doctor,
     token: str | None,
@@ -928,6 +989,7 @@ def check_config(
     refresh_source: str = "",
     token_raw: str | None = None,
     refresh_raw: str | None = None,
+    choice: TokenChoice | None = None,
 ) -> ProxyInfo | None:
     doc.section("Конфигурация")
     if env_file is not None:
@@ -949,6 +1011,17 @@ def check_config(
     _STATE["has_refresh"] = bool(refresh)
     if token:
         doc.ok("Токен найден", f"источник: {token_source}, значение: {mask_secret(token)}")
+        if choice is not None and choice.note:
+            doc.info(
+                choice.note,
+                "демон выбирает так же: берёт пару, где токен свежее"
+                + (
+                    "; устаревшие строки MESH_AUPD_TOKEN / MESH_AUPD_REFRESH_TOKEN в .env "
+                    "можно удалить — они больше не нужны"
+                    if "файла сессии" in choice.note.split(":")[0]
+                    else ""
+                ),
+            )
         report_token(doc, "Токен", token_info, bool(refresh))
         if refresh:
             doc.ok(
@@ -1019,6 +1092,14 @@ def check_config(
             doc.warn(f"Файл сессии {session} повреждён", str(exc), f"rm {session} и войдите заново")
     else:
         doc.info(f"Файл сессии {session} отсутствует (это нормально, если есть env-переменные)")
+    write_problem = session_write_problem(session)
+    if write_problem:
+        doc.warn(
+            "Обновлённые токены не удастся сохранить",
+            write_problem,
+            "иначе после перезапуска демона понадобится новый вход (qr-login): исправьте права "
+            "или задайте другой файл — MESH_SESSION_FILE=/путь/к/файлу.json",
+        )
 
     return proxy
 
@@ -1850,13 +1931,12 @@ def main(argv: list[str] | None = None) -> int:
     env_file, env_values = load_dotenv()
     # источник токена определяем до того, как .env попадёт в окружение, иначе значения из
     # .env выглядели бы как «переменная окружения»
-    token_raw, token_source = read_token(args.token, env_values)
-    refresh_raw, refresh_source = read_refresh_token(env_values)
+    choice = choose_tokens(args.token, env_values)
+    token_raw, token_source = choice.access_raw, choice.access_source
+    refresh_raw, refresh_source = choice.refresh_raw, choice.refresh_source
     # как и клиент, очищаем вставленные значения от «Bearer», «aupd_token=», строки Cookie
     token = clean_token(token_raw)
-    refresh = clean_token(refresh_raw, "aupd_refresh_token") or cookie_value(
-        token_raw, "aupd_refresh_token"
-    )
+    refresh = clean_token(refresh_raw, "aupd_refresh_token")
     for key, value in env_values.items():
         os.environ.setdefault(key, value)
     collect_secrets(token, env_values)  # с этого момента они вырезаются из любого вывода
@@ -1877,7 +1957,7 @@ def main(argv: list[str] | None = None) -> int:
     check_packages(doc)
     proxy = check_config(
         doc, token, token_source, env_file, env_values, refresh, refresh_source,
-        token_raw=token_raw, refresh_raw=refresh_raw,
+        token_raw=token_raw, refresh_raw=refresh_raw, choice=choice,
     )
 
     check_port(doc)

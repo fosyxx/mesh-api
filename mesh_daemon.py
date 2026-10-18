@@ -24,6 +24,7 @@
     MESH_BIND_HOST             — адрес прослушивания (по умолчанию 0.0.0.0)
     MESH_HTTP                  — 0: не поднимать HTTP API (данные только в файлах кэша)
     MESH_PORT_STRICT           — 1: при занятом порте не искать запасной, а завершиться
+    MESH_TOKEN_WARN_DAYS       — за сколько дней предупреждать о конце refresh-токена (по умолчанию 3)
     MESH_TZ                    — часовой пояс расписания (по умолчанию Europe/Moscow)
     MESH_HOMEWORK_INTERVAL_MIN — интервал ДЗ в минутах (по умолчанию 60)
     MESH_LESSONS_HOUR          — час обновления расписания (по умолчанию 6)
@@ -47,6 +48,7 @@ import logging
 import os
 import random
 import signal
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -120,6 +122,8 @@ RUN_ONCE = (os.getenv("MESH_ONCE", "0") or "0").strip().lower() in {
 TOKEN, REFRESH_TOKEN = env_tokens()
 # пауза запросов после отказа токена: не долбим МЭШ каждую минуту, пока токен не заменят
 AUTH_RETRY_MIN = int(os.getenv("MESH_AUTH_RETRY_MIN") or 15)
+# за сколько дней до конца refresh-токена предупредить, что пора сделать qr-login
+TOKEN_WARN_DAYS = float(os.getenv("MESH_TOKEN_WARN_DAYS") or 3)
 STUDENT_ID = os.getenv("MESH_STUDENT_ID")
 if STUDENT_ID is not None:
     try:
@@ -299,6 +303,7 @@ async def _get_client(source: str | None = None) -> MeshClient:
         )
     _client, _client_source = client, source
     log.info("Токены взяты из %s", _SOURCE_NAMES[source])
+    _note_tokens(client)
     return _client
 
 
@@ -328,6 +333,126 @@ _job_locks: dict[str, asyncio.Lock] = {
     "lessons": asyncio.Lock(),
     "marks": asyncio.Lock(),
 }
+
+
+# ---------- сроки токенов ----------
+_tokens_seen: dict[str, Any] = {"access": None}
+_expiry_warned_at: datetime | None = None
+
+
+def _human_span(seconds: float) -> str:
+    seconds = abs(int(seconds))
+    if seconds < 90:
+        return f"{seconds} с"
+    minutes = seconds // 60
+    if minutes < 120:
+        return f"{minutes} мин"
+    hours = minutes // 60
+    if hours < 48:
+        return f"{hours} ч"
+    return f"{hours // 24} дн"
+
+
+def _fromtimestamp(ts: float) -> datetime:
+    return datetime.fromtimestamp(ts, TZ) if TZ is not None else datetime.fromtimestamp(ts)
+
+
+def _describe_expiry(token: str | None) -> str:
+    """Срок действия токена по полю exp (если токен — JWT)."""
+    if not token:
+        return "отсутствует"
+    _iat, exp = jwt_times(token)
+    if exp is None:
+        return "срок неизвестен (токен не JWT)"
+    left = exp - time.time()
+    tail = f"истёк {_human_span(left)} назад" if left <= 0 else f"ещё {_human_span(left)}"
+    return f"до {_fromtimestamp(exp):%d.%m %H:%M} ({tail})"
+
+
+def _note_tokens(client: MeshClient) -> None:
+    """Записать в лог сроки токенов, когда они появились или сменились (после refresh)."""
+    access = client.aupd_token
+    if not access or access == _tokens_seen["access"]:
+        return
+    refreshed = _tokens_seen["access"] is not None
+    _tokens_seen["access"] = access
+    refresh = client.aupd_refresh_token
+    log.info(
+        "Токены %s: access %s; refresh %s",
+        "обновлены" if refreshed else f"(из {_SOURCE_NAMES.get(_client_source, '?')})",
+        _describe_expiry(access),
+        _describe_expiry(refresh) if refresh else "отсутствует — автообновление невозможно",
+    )
+
+
+def _warn_if_refresh_expiring() -> None:
+    """Заранее предупредить, что refresh-токен скоро перестанет действовать (не чаще раза в 12 ч).
+
+    Порог — меньшее из MESH_TOKEN_WARN_DAYS и четверти полного срока токена: так у токена с
+    коротким сроком, который демон продлевает при каждом обновлении, не бывает ложных тревог.
+    """
+    global _expiry_warned_at
+    client = _client
+    if client is None or not client.aupd_refresh_token:
+        return
+    iat, exp = jwt_times(client.aupd_refresh_token)
+    if exp is None:
+        return
+    threshold = TOKEN_WARN_DAYS * 86400
+    if iat is not None and exp > iat:
+        threshold = min(threshold, 0.25 * (exp - iat))
+    left = exp - time.time()
+    if left >= threshold:
+        return
+    now = _now()
+    if _expiry_warned_at is not None and (now - _expiry_warned_at).total_seconds() < 12 * 3600:
+        return
+    _expiry_warned_at = now
+    if left <= 0:
+        log.warning(
+            "Refresh-токен уже истёк (%s) — обновить сессию автоматически нельзя. "
+            "Войдите заново: python3 mesh_client.py qr-login", _describe_expiry(client.aupd_refresh_token),
+        )
+    else:
+        log.warning(
+            "Refresh-токен действует ещё %s — выполните python3 mesh_client.py qr-login "
+            "заранее, чтобы данные не перестали обновляться", _human_span(left),
+        )
+
+
+def _tokens_status() -> dict[str, Any]:
+    """Сведения о токенах для /status — только сроки, без самих токенов."""
+    client = _client
+    if client is None:
+        return {"source": None}
+
+    def iso(token: str | None) -> str | None:
+        _iat, exp = jwt_times(token)
+        return _fromtimestamp(exp).isoformat() if exp else None
+
+    return {
+        "source": _client_source,
+        "access_expires": iso(client.aupd_token),
+        "refresh_present": bool(client.aupd_refresh_token),
+        "refresh_expires": iso(client.aupd_refresh_token),
+    }
+
+
+def _session_write_problem() -> str | None:
+    """Почему обновлённые токены не удастся сохранить в файл сессии (или None, если всё в порядке)."""
+    try:
+        if SESSION_FILE.exists():
+            if not os.access(SESSION_FILE, os.W_OK):
+                return f"нет прав на запись в файл {SESSION_FILE}"
+            return None  # файл доступен для записи — клиент запишет хотя бы напрямую
+        directory = SESSION_FILE.parent
+        while not directory.exists() and directory != directory.parent:
+            directory = directory.parent
+        if not os.access(directory, os.W_OK | os.X_OK):
+            return f"нет прав на запись в каталог {directory}"
+    except OSError as exc:
+        return str(exc)
+    return None
 
 
 # ---------- пауза после отказа токена ----------
@@ -379,7 +504,9 @@ async def _fetch(
     switched = False
     for attempt in range(1, retries + 1):
         try:
-            return await action(client)
+            result = await action(client)
+            _note_tokens(client)  # если токены обновились по refresh — сроки попадут в лог
+            return result
         except Exception as exc:
             if _is_auth_error(exc) and not switched:
                 other = "env" if _client_source == "session" else "session"
@@ -488,6 +615,7 @@ async def scheduler() -> None:
     while True:
         now = _now()
         hour = now.hour
+        _warn_if_refresh_expiring()
 
         # Случайный offset для разовых задач (генерируется раз в день)
         if _offsets.get("date") != now.date().isoformat():
@@ -544,6 +672,7 @@ async def status() -> dict[str, Any]:
         "cache_files": [p.name for p in CACHE_DIR.iterdir() if p.is_file()],
         "cache_dir": str(CACHE_DIR),
         "http_port": HTTP_PORT,
+        "tokens": _tokens_status(),
         # не None — токен не принят, запросы к МЭШ приостановлены до этого времени
         "auth_blocked_until": (
             _auth_block["until"].isoformat() if _auth_block["until"] else None
@@ -803,6 +932,14 @@ async def main() -> None:
                 reason, HTTP_PORT, HTTP_PORT,
             )
     _write_lock_note()
+    write_problem = _session_write_problem()
+    if write_problem:
+        log.warning(
+            "Обновлённые токены не удастся сохранить: %s. Пока демон работает, они живут в "
+            "памяти, но после перезапуска понадобится новый вход (qr-login). Исправьте права "
+            "или задайте другой файл: MESH_SESSION_FILE=/путь/к/файлу.json",
+            write_problem,
+        )
     log.info(
         "Демон МЭШ запущен. Кэш: %s, %s, часовой пояс: %s, файл сессии: %s",
         CACHE_DIR, f"порт: {HTTP_PORT}" if HTTP_ENABLED else "HTTP API выключен", TIMEZONE,

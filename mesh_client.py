@@ -765,7 +765,19 @@ class MeshClient:
             self._client.aupd_refresh_token = refresh
         register_secret(aupd)
         register_secret(refresh)
-        self.save_session()
+        try:
+            self.save_session()
+        except OSError as exc:
+            # сервер уже выдал новую пару, а старый refresh больше не действует: без записи в
+            # файл после перезапуска придётся входить заново, поэтому говорим об этом громко
+            log.error(
+                "Токены обновлены, но сохранить их в %s не удалось: %s. Пока демон работает, "
+                "они живут в памяти, но после перезапуска понадобится новый вход "
+                "(python3 mesh_client.py qr-login). Проверьте права на файл и каталог.",
+                self.session_file, exc,
+            )
+        else:
+            log.info("Сессия обновлена: получена новая пара токенов")
         return aupd, refresh
 
     async def start_qr_login(self, return_type: str = "link") -> tuple[Any, int]:
@@ -818,7 +830,29 @@ class MeshClient:
             "aupd_refresh_token": self._client.aupd_refresh_token,
             "student_id": self.student_id,
         }
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        # refresh-токен одноразовый: если запись оборвётся посередине, обновлённая пара
+        # потеряется, а старая уже не работает — придётся входить заново. Поэтому пишем во
+        # временный файл (сразу с правами 600 — без окна, когда токены читаемы всем) и
+        # атомарно подменяем им файл сессии.
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                    handle.write(payload)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except OSError:
+            # каталог не доступен для записи, а сам файл — доступен: пишем напрямую
+            path.write_text(payload, encoding="utf-8")
         try:
             os.chmod(path, 0o600)
         except OSError:
