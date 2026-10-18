@@ -100,7 +100,9 @@ def load_dotenv(path: str = ".env") -> Path | None:
     """Прочитать .env (текущая папка → папка скрипта) в os.environ.
 
     Уже заданные переменные окружения не перезаписываются. Поддерживаются
-    строки вида `KEY=value`, `export KEY=value` и значения в кавычках.
+    строки вида `KEY=value`, `export KEY=value` и значения в кавычках. Если ключ
+    повторяется в файле, действует последняя строка (поэтому `echo KEY=… >> .env`
+    работает так, как ожидается).
     Возвращает путь к прочитанному файлу или None.
     """
     for candidate in (Path(path), Path(__file__).resolve().parent / path):
@@ -111,6 +113,7 @@ def load_dotenv(path: str = ".env") -> Path | None:
         except OSError as exc:
             print(f"Не удалось прочитать {candidate}: {exc}", file=sys.stderr)
             continue
+        values: dict[str, str] = {}
         for raw in text.splitlines():
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -121,8 +124,10 @@ def load_dotenv(path: str = ".env") -> Path | None:
             key, value = key.strip(), value.strip()
             if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
                 value = value[1:-1]
-            if key and key not in os.environ:
-                os.environ[key] = value
+            if key:
+                values[key] = value  # при повторе ключа побеждает ПОСЛЕДНЯЯ строка файла
+        for key, value in values.items():
+            os.environ.setdefault(key, value)  # переменные окружения сильнее .env
         return candidate
     return None
 

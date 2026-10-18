@@ -22,6 +22,7 @@
     MESH_LOG_FILE              — файл лога (по умолчанию ./mesh.log)
     MESH_PORT                  — порт HTTP API (по умолчанию 8000)
     MESH_BIND_HOST             — адрес прослушивания (по умолчанию 0.0.0.0)
+    MESH_HTTP                  — 0: не поднимать HTTP API (данные только в файлах кэша)
     MESH_TZ                    — часовой пояс расписания (по умолчанию Europe/Moscow)
     MESH_HOMEWORK_INTERVAL_MIN — интервал ДЗ в минутах (по умолчанию 60)
     MESH_LESSONS_HOUR          — час обновления расписания (по умолчанию 6)
@@ -71,8 +72,18 @@ if BOT_DIR:
 LOG_FILE = os.getenv("MESH_LOG_FILE", "./mesh.log")
 # MESH_PORT имеет приоритет над общим PORT (в PORT часто прописывают порт
 # самого приложения/бота — из-за этого демон молча уезжал на чужой порт)
-PORT = int(os.getenv("MESH_PORT") or os.getenv("PORT") or 8000)
+_port_raw = (os.getenv("MESH_PORT") or os.getenv("PORT") or "8000").strip()
+try:
+    PORT = int(_port_raw)
+except ValueError:
+    raise SystemExit(
+        f"Неверный порт MESH_PORT={_port_raw!r}: ожидается число, например MESH_PORT=8000"
+    ) from None
 BIND_HOST = os.getenv("MESH_BIND_HOST", "0.0.0.0")
+# MESH_HTTP=0 — не поднимать HTTP API вообще (если бот читает файлы кэша, порт не нужен)
+HTTP_ENABLED = (os.getenv("MESH_HTTP", "1") or "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
 SESSION_FILE = Path(os.getenv("MESH_SESSION_FILE", str(Path.home() / ".mesh_session.json")))
 TIMEZONE = os.getenv("MESH_TZ", "Europe/Moscow")
 REQUEST_TIMEOUT = float(os.getenv("MESH_REQUEST_TIMEOUT", "30"))
@@ -619,17 +630,80 @@ async def _initial_sync() -> None:
     log.info("Перехожу к работе по расписанию")
 
 
-def _port_is_free(host: str, port: int) -> bool:
-    """Проверить, что порт не занят (иначе демон молча умирает на старте)."""
+def _port_error(host: str, port: int) -> str | None:
+    """None — порт свободен; 'busy' — занят; 'denied' — нет прав (порты ниже 1024)."""
+    import errno
     import socket
 
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.bind((host, port))
-        except OSError:
-            return False
-    return True
+        except OSError as exc:
+            return "denied" if exc.errno == errno.EACCES else "busy"
+    return None
+
+
+def _free_port(host: str, avoid: tuple[int, ...] = ()) -> int:
+    """Подобрать свободный порт для подсказки (не из `avoid`)."""
+    import socket
+
+    for candidate in (8001, 8081, 8090, 8765, 9000, 18000, 18080):
+        if candidate not in avoid and _port_error(host, candidate) is None:
+            return candidate
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+def _port_owner(port: int) -> str | None:
+    """Кто слушает порт, по `ss` (без root виден только свой процесс) — для сообщения об ошибке."""
+    import re
+    import shutil
+    import subprocess
+
+    if not shutil.which("ss"):
+        return None
+    try:
+        out = subprocess.run(
+            ["ss", "-ltnp", f"sport = :{port}"], capture_output=True, text=True, timeout=3
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r'users:\(\("([^"]+)",pid=(\d+)', out)
+    return f"{match.group(1)} (pid {match.group(2)})" if match else None
+
+
+def _is_mesh_daemon(port: int) -> bool:
+    """Отвечает ли на порту демон МЭШ (по /status) — например, прежний запуск."""
+    import urllib.request
+
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # мимо прокси
+        with opener.open(f"http://127.0.0.1:{port}/status", timeout=1.5) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(data, dict) and "last_update" in data and "cache_dir" in data
+
+
+def _explain_busy_port(host: str, port: int, problem: str) -> str:
+    """Понятное объяснение, почему не удалось занять порт, и что с этим делать."""
+    free = _free_port(host, avoid=(port,))
+    if problem == "denied":
+        reason = f"Нет прав слушать порт {port} (порты ниже 1024 — только для root)"
+    elif _is_mesh_daemon(port):
+        reason = (
+            f"Порт {port} уже занят другим запуском демона МЭШ — остановите его "
+            "(pkill -f mesh_daemon.py или systemctl stop mesh)"
+        )
+    else:
+        owner = _port_owner(port)
+        reason = f"Порт {port} занят " + (f"процессом {owner}" if owner else "другим процессом")
+    return (
+        f"{reason}. Свободный порт: MESH_PORT={free} (пропишите в .env). "
+        "Если HTTP API не нужен (бот читает файлы кэша) — MESH_HTTP=0"
+    )
 
 
 async def main() -> None:
@@ -643,40 +717,48 @@ async def main() -> None:
 
     _load_meta()
     log.info(
-        "Демон МЭШ запущен. Кэш: %s, порт: %d, часовой пояс: %s, файл сессии: %s",
-        CACHE_DIR, PORT, TIMEZONE, SESSION_FILE,
+        "Демон МЭШ запущен. Кэш: %s, %s, часовой пояс: %s, файл сессии: %s",
+        CACHE_DIR, f"порт: {PORT}" if HTTP_ENABLED else "HTTP API выключен", TIMEZONE, SESSION_FILE,
     )
 
-    if not _port_is_free(BIND_HOST, PORT):
-        log.error(
-            "Порт %d уже занят (другой процесс?). Укажите другой порт: MESH_PORT=8080",
-            PORT,
-        )
-        raise SystemExit(1)
+    if HTTP_ENABLED:
+        problem = _port_error(BIND_HOST, PORT)
+        if problem:
+            log.error(_explain_busy_port(BIND_HOST, PORT, problem))
+            raise SystemExit(1)
 
     if STARTUP_CHECK:
         await _startup_check()
 
     # HTTP сервер поднимаем первым, чтобы кэш был доступен клиенту сразу,
     # пока идёт стартовая синхронизация
-    import uvicorn
+    server = None
+    server_task = None
+    if HTTP_ENABLED:
+        import uvicorn
 
-    config = uvicorn.Config(app, host=BIND_HOST, port=PORT, log_level="warning")
-    server = uvicorn.Server(config)
-    server_task = asyncio.create_task(server.serve())
-    await asyncio.sleep(0.3)
-    log.info("HTTP API слушает %s:%d (/health, /status, /all)", BIND_HOST, PORT)
+        config = uvicorn.Config(app, host=BIND_HOST, port=PORT, log_level="warning")
+        server = uvicorn.Server(config)
+        server_task = asyncio.create_task(server.serve())
+        await asyncio.sleep(0.3)
+        log.info("HTTP API слушает %s:%d (/health, /status, /all)", BIND_HOST, PORT)
+    else:
+        log.info("HTTP API отключён (MESH_HTTP=0): данные лежат в файлах кэша %s", CACHE_DIR)
 
     # Сначала забираем данные, и только потом переходим к расписанию
     await _initial_sync()
 
     if RUN_ONCE:
         log.info("Режим MESH_ONCE=1: разовая синхронизация выполнена, выхожу")
-        server.should_exit = True
-        await server_task
+        if server is not None and server_task is not None:
+            server.should_exit = True
+            await server_task
         return
 
-    await asyncio.gather(scheduler(), server_task)
+    if server_task is not None:
+        await asyncio.gather(scheduler(), server_task)
+    else:
+        await scheduler()
 
 
 def _handle_signal(sig, frame):

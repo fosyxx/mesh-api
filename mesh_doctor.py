@@ -22,6 +22,7 @@
    10. Расхождение часов сервера с часами МЭШ (ломает TLS и подпись токена)
    11. Если задан MESH_PROXY: работает ли прокси (логин/пароль, CONNECT на 443)
        и достаёт ли он до МЭШ — теми же способами, что и демон (aiohttp, curl)
+   12. Порт HTTP API демона: свободен ли он, кто его занял, какой порт свободен
 
 Отчёт можно публиковать: токены, логины/пароли прокси и тела ответов не
 печатаются (весь вывод проходит через scrub()).
@@ -1336,6 +1337,100 @@ def check_proxy(doc: Doctor, proxy: ProxyInfo, token: str | None) -> bool:
     return True
 
 
+def _port_error(host: str, port: int) -> str | None:
+    """None — порт свободен; 'busy' — занят; 'denied' — нет прав (порты ниже 1024)."""
+    import errno
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((host, port))
+        except OSError as exc:
+            return "denied" if exc.errno == errno.EACCES else "busy"
+    return None
+
+
+def _free_port(host: str, avoid: tuple[int, ...] = ()) -> int:
+    for candidate in (8001, 8081, 8090, 8765, 9000, 18000, 18080):
+        if candidate not in avoid and _port_error(host, candidate) is None:
+            return candidate
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+def _port_owner(port: int) -> str | None:
+    """Кто слушает порт, по `ss` (без root виден только свой процесс)."""
+    if not shutil.which("ss"):
+        return None
+    try:
+        out = subprocess.run(
+            ["ss", "-ltnp", f"sport = :{port}"], capture_output=True, text=True, timeout=3
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    match = re.search(r'users:\(\("([^"]+)",pid=(\d+)', out)
+    return f"{match.group(1)} (pid {match.group(2)})" if match else None
+
+
+def _is_mesh_daemon(port: int) -> bool:
+    """Отвечает ли на порту демон МЭШ (по /status)."""
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # мимо прокси
+        with opener.open(f"http://127.0.0.1:{port}/status", timeout=1.5) as resp:
+            data = json.loads(resp.read(65536).decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return False
+    return isinstance(data, dict) and "last_update" in data and "cache_dir" in data
+
+
+def check_port(doc: Doctor) -> None:
+    """Порт HTTP API демона: свободен ли он и кто его занял (вызывается после загрузки .env)."""
+    doc.section("Порт HTTP API демона")
+    if (os.getenv("MESH_HTTP") or "1").strip().lower() in {"0", "false", "no", "off"}:
+        doc.info("HTTP API отключён (MESH_HTTP=0) — порт демону не нужен")
+        return
+    raw = (os.getenv("MESH_PORT") or os.getenv("PORT") or "8000").strip()
+    host = os.getenv("MESH_BIND_HOST") or "0.0.0.0"
+    try:
+        port = int(raw)
+    except ValueError:
+        doc.fail(
+            f"Порт задан неверно: MESH_PORT={raw!r}",
+            "ожидается число, например 8000",
+            "поправьте MESH_PORT в .env",
+        )
+        return
+    problem = _port_error(host, port)
+    if problem is None:
+        doc.ok(f"Порт {port} свободен — демон сможет его занять")
+        return
+    free = _free_port(host, avoid=(port,))
+    advice = (
+        f"свободный порт: MESH_PORT={free}. Впишите его в .env (если ключ уже есть — поправьте "
+        "строку; при повторе ключа действует последняя). Если HTTP API не нужен (бот читает "
+        "файлы кэша) — MESH_HTTP=0"
+    )
+    if problem == "denied":
+        doc.fail(
+            f"Нет прав слушать порт {port}",
+            "порты ниже 1024 доступны только root",
+            advice,
+        )
+    elif _is_mesh_daemon(port):
+        doc.info(
+            f"На порту {port} уже работает демон МЭШ",
+            "это нормально, если вы его запускали; второй экземпляр на этот порт не встанет",
+        )
+    else:
+        owner = _port_owner(port)
+        doc.warn(
+            f"Порт {port} занят " + (f"процессом {owner}" if owner else "другим процессом"),
+            "демон не сможет запуститься на этом порту",
+            advice,
+        )
+
+
 def check_dns(doc: Doctor) -> dict[str, list[str]]:
     doc.section("DNS")
     resolved: dict[str, list[str]] = {}
@@ -1730,6 +1825,8 @@ def main(argv: list[str] | None = None) -> int:
         doc, token, token_source, env_file, env_values, refresh, refresh_source,
         token_raw=token_raw, refresh_raw=refresh_raw,
     )
+
+    check_port(doc)
 
     proxy_ok = False
     if not args.skip_network:
