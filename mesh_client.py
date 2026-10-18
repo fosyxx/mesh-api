@@ -540,9 +540,11 @@ def error_hint(exc: BaseException) -> str | None:
             )
         if status == 403:
             return (
-                "Доступ запрещён (403). Чаще всего это антибот-защита (Raptor) по IP вашего VPS. "
-                "Проверьте: python3 mesh_doctor.py. При блокировке по IP помогает российский "
-                "адрес: MESH_PROXY=http://user:pass@host:port"
+                "Доступ запрещён (403). Возможны две причины: антибот-защита по IP вашего VPS "
+                "(тогда помогает российский адрес: MESH_PROXY=http://user:pass@host:port) либо "
+                "токен отозван сервером (token_revoked: пару заменили новой или сессию "
+                "завершили) — тогда войдите заново: python3 mesh_client.py qr-login. "
+                "Различит их python3 mesh_doctor.py"
             )
         if status == 429:
             return "Лимит запросов (429). Уменьшите частоту опроса (MESH_HOMEWORK_INTERVAL_MIN)."
@@ -745,16 +747,26 @@ class MeshClient:
 
     async def refresh(self) -> tuple[str, str]:
         """Обновить пару токенов. Возвращает (aupd_token, aupd_refresh_token)."""
-        from mosdiary.exceptions import TokenExpired
+        from mosdiary.exceptions import APIHTTPException, TokenExpired
 
         current = self._client.aupd_refresh_token
         if current and current in self._dead_refresh:
-            raise TokenExpired("Сервер отклонил aupd_refresh_token (HTTP 401)")
+            raise TokenExpired("Сервер отклонил aupd_refresh_token (HTTP 401/403)")
         try:
             result = await self._client.refresh_session()
         except TokenExpired:
             if current:
                 self._dead_refresh.add(current)
+            raise
+        except APIHTTPException as exc:
+            # использованный или отозванный refresh-токен МЭШ отклоняет кодом 403 (token_revoked),
+            # а не 401 — библиотека превращает в TokenExpired только 401, поэтому делаем это здесь
+            if exc.status_code in (401, 403):
+                if current:
+                    self._dead_refresh.add(current)
+                raise TokenExpired(
+                    f"Сервер отклонил aupd_refresh_token (HTTP {exc.status_code})"
+                ) from exc
             raise
         if isinstance(result, tuple):
             aupd, refresh = result[0], result[1]

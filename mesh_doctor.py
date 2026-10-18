@@ -812,6 +812,11 @@ def token_rejected_details() -> tuple[str, str]:
     return "сервер не принял токен; срок действия по самому токену определить нельзя", hint
 
 
+def is_token_revoked(body: str | None) -> bool:
+    """Ответ 403 с token_revoked: сервер отозвал токен (это НЕ антибот и не блокировка по IP)."""
+    return "token_revoked" in (body or "").lower()
+
+
 def looks_like_antibot(body: str) -> list[str]:
     low = body.lower()
     return [m for m in ANTIBOT_MARKERS if m in low]
@@ -1386,6 +1391,15 @@ def check_proxy(doc: Doctor, proxy: ProxyInfo, token: str | None) -> bool:
 
     status = aio["status"] if aio is not None and aio["status"] else answered[0]["status"]
     body = aio["body"] if aio is not None else ""
+    if status == 403 and is_token_revoked(body):
+        detail, hint = token_rejected_details()
+        doc.fail(
+            "Токен отозван сервером (403 token_revoked) — прокси при этом работает",
+            "сервер отозвал токен: пару заменили новой (обновление по refresh, вход в другом "
+            "месте) или сессию завершили. " + detail,
+            hint,
+        )
+        return True  # сеть и прокси в порядке — проблема только в токене
     markers = looks_like_antibot(body)
     if status == 403 or markers:
         doc.fail(
@@ -1778,6 +1792,13 @@ def check_http(doc: Doctor, token: str | None) -> dict[str, Any]:
             doc.fail("API вернул 401 — токен не принят", detail, hint)
         else:
             doc.info("API вернул 401: токена нет — это ожидаемо")
+    elif status == 403 and is_token_revoked(body):
+        detail, hint = token_rejected_details()
+        doc.fail(
+            "Токен отозван сервером (403 token_revoked)",
+            "сервер отозвал токен: пару заменили новой или сессию завершили. " + detail,
+            hint,
+        )
     elif status == 403:
         doc.fail(
             "API вернул 403 — доступ запрещён",
@@ -1905,6 +1926,9 @@ def check_token_only(doc: Doctor, token: str | None) -> None:
     elif status == 401:
         detail, hint = token_rejected_details()
         doc.fail("Токен отклонён (401)", detail, hint)
+    elif status == 403 and is_token_revoked(result["body"]):
+        detail, hint = token_rejected_details()
+        doc.fail("Токен отозван сервером (403 token_revoked)", detail, hint)
     elif status == 403:
         doc.fail("Токен отклонён (403)", "блокировка или нет прав")
     else:
