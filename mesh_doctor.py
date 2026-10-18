@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -136,7 +137,7 @@ class Doctor:
         self.add("fail", title, detail, hint)
 
     # -- итог --
-    def summary(self) -> int:
+    def summary(self, network_checked: bool = True) -> int:
         fails = [f for f in self.findings if f["level"] == "fail"]
         warns = [f for f in self.findings if f["level"] == "warn"]
         print()
@@ -144,7 +145,10 @@ class Doctor:
         print(self._c("ИТОГ", BOLD))
         print(self._c("═" * 62, BOLD))
         if not fails and not warns:
-            print(self._c("✔ Всё в порядке: окружение готово, API МЭШ отвечает.", GREEN))
+            if network_checked:
+                print(self._c("✔ Всё в порядке: окружение готово, API МЭШ отвечает.", GREEN))
+            else:
+                print(self._c("✔ Локальные проверки пройдены (сеть не проверялась).", GREEN))
             return 0
         if fails:
             print(self._c(f"✖ Критичных проблем: {len(fails)}", RED))
@@ -243,9 +247,59 @@ def looks_like_antibot(body: str) -> list[str]:
     return [m for m in ANTIBOT_MARKERS if m in low]
 
 
+def mask_secret(value: str | None) -> str:
+    """Скрыть секрет: показать только длину и короткий отпечаток-хеш.
+
+    Хеш нужен, чтобы можно было сравнить «тот же ли токен» в двух запусках,
+    не раскрывая само значение.
+    """
+    if value is None:
+        return "(не задан)"
+    value = value.strip()
+    if not value:
+        return "(пусто)"
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:8]
+    return f"<скрыто: {len(value)} симв., sha256:{digest}>"
+
+
+def mask_proxy(url: str) -> str:
+    """Скрыть логин и пароль в URL прокси, оставив схему, хост и порт."""
+    from urllib.parse import urlparse
+
+    raw = (url or "").strip()
+    if not raw:
+        return "(пусто)"
+    try:
+        parsed = urlparse(raw if "://" in raw else f"http://{raw}")
+    except ValueError:
+        return "<скрыто>"
+    if not parsed.hostname:
+        return "<скрыто>"
+    host = parsed.hostname
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    if parsed.username is None and parsed.password is None:
+        return f"{parsed.scheme}://{host}"
+    return f"{parsed.scheme}://***:***@{host}"
+
+
 def describe_body(body: str, limit: int = 220) -> str:
-    text = " ".join(body.split())
-    return text[:limit] + ("…" if len(text) > limit else "")
+    """Короткое описание ответа БЕЗ содержимого (в отчёте могут быть личные данные)."""
+    if not body:
+        return "(пустое тело)"
+    text = body.strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        markers = looks_like_antibot(text)
+        if markers:
+            return f"HTML-заглушка антибота, маркеры: {', '.join(markers[:4])}"
+        return f"не-JSON ответ, {len(text)} симв."
+    if isinstance(data, dict):
+        return f"JSON, ключи: {', '.join(list(data)[:10])}"
+    if isinstance(data, list):
+        return f"JSON-массив, элементов: {len(data)}"
+    return f"JSON, тип: {type(data).__name__}"
 
 
 # --- проверки ---------------------------------------------------------------
@@ -372,8 +426,7 @@ def check_config(
         )
 
     if token:
-        shown = token[:6] + "…" + token[-4:] if len(token) > 14 else "…"
-        doc.ok("Токен найден", f"источник: {token_source}, значение: {shown}")
+        doc.ok("Токен найден", f"источник: {token_source}, значение: {mask_secret(token)}")
     else:
         doc.warn(
             "Токен не найден",
@@ -387,7 +440,7 @@ def check_config(
         value = os.getenv(var) or env_values.get(var)
         if value and value.strip():
             proxy = value.strip()
-            doc.info(f"{var}={value}")
+            doc.info(f"{var}={mask_proxy(proxy)}", "логин/пароль скрыты")
             break
     for var in ("NO_PROXY", "no_proxy", "MESH_TRUST_ENV"):
         value = os.getenv(var) or env_values.get(var)
@@ -410,7 +463,7 @@ def check_config(
 
 def check_proxy(doc: Doctor, proxy_url: str) -> None:
     """Проверить, работает ли прокси и доходит ли через него МЭШ."""
-    doc.section(f"Проверка через прокси ({proxy_url})")
+    doc.section(f"Проверка через прокси ({mask_proxy(proxy_url)})")
 
     endpoint = parse_proxy(proxy_url)
     if endpoint is None:
@@ -850,6 +903,12 @@ def main(argv: list[str] | None = None) -> int:
     token, token_source = read_token(args.token, env_values)
     doc = Doctor(use_color=not args.json and not args.no_color and sys.stdout.isatty())
 
+    if not args.json:
+        print(
+            "mesh_doctor: отчёт пригоден для публикации — токены, пароли прокси "
+            "и тела ответов скрыты (показываются только длина и хеш)."
+        )
+
     check_python(doc)
     check_packages(doc)
     proxy = check_config(doc, token, token_source, env_file, env_values)
@@ -878,7 +937,7 @@ def main(argv: list[str] | None = None) -> int:
                 indent=2,
             )
         )
-    return doc.summary()
+    return doc.summary(network_checked=not args.skip_network)
 
 
 if __name__ == "__main__":
