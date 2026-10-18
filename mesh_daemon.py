@@ -166,14 +166,22 @@ def _session_tokens() -> tuple[str | None, str | None]:
 
 
 # ---------- логирование ----------
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
+# Проблемы с правами не должны ронять демон сырым traceback на импорте (типичный случай: файлы
+# кэша и лога создал root, а работать должен другой пользователь) — запоминаем и объясняем в main().
+_startup_problems: list[str] = []
+try:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+except OSError as _exc:
+    _startup_problems.append(f"каталог кэша {CACHE_DIR}: {_exc}")
+_log_handlers: list[logging.Handler] = [logging.StreamHandler()]
+try:
+    _log_handlers.insert(0, logging.FileHandler(LOG_FILE, encoding="utf-8"))
+except OSError as _exc:
+    _startup_problems.append(f"лог-файл {LOG_FILE}: {_exc} — пишу только в консоль/journald")
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler(),
-    ],
+    handlers=_log_handlers,
 )
 install_secret_filter()  # токены и пароль прокси не должны попадать в mesh.log и journald
 log = logging.getLogger("mesh_daemon")
@@ -333,6 +341,61 @@ _job_locks: dict[str, asyncio.Lock] = {
     "lessons": asyncio.Lock(),
     "marks": asyncio.Lock(),
 }
+
+
+# ---------- права на файлы и пользователь ----------
+def _current_user() -> str:
+    try:
+        import getpass
+
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001
+        return "пользователь_демона"
+
+
+def _file_access_problems() -> list[str]:
+    """Что мешает демону писать кэш (обычно — файлы, созданные от root)."""
+    problems: list[str] = []
+    if CACHE_DIR.exists() and not os.access(CACHE_DIR, os.W_OK | os.X_OK):
+        problems.append(f"нет прав на запись в каталог кэша {CACHE_DIR}")
+    else:
+        try:
+            locked = [
+                f.name
+                for f in CACHE_DIR.iterdir()
+                if f.is_file() and not os.access(f, os.W_OK)
+            ]
+        except OSError:
+            locked = []
+        if locked:
+            problems.append(
+                f"в каталоге кэша {CACHE_DIR} есть файлы без права записи: "
+                + ", ".join(sorted(locked)[:4])
+            )
+    return problems
+
+
+def _run_as_warning() -> str | None:
+    """Предупреждение, если демон запущен от root, а проект принадлежит другому пользователю."""
+    try:
+        import pwd
+
+        euid = os.geteuid()
+        owner_uid = Path(__file__).resolve().parent.stat().st_uid
+    except (ImportError, AttributeError, OSError):
+        return None
+    if euid != 0 or owner_uid == 0:
+        return None
+    try:
+        owner = pwd.getpwuid(owner_uid).pw_name
+    except KeyError:
+        owner = str(owner_uid)
+    return (
+        f"Демон запущен от root, а проект принадлежит пользователю {owner}. Здесь HOME={Path.home()}, "
+        f"поэтому файл сессии — {SESSION_FILE}, а не тот, что у сервиса от {owner}; файлы кэша, лога "
+        f"и сессии, созданные от root, потом станут недоступны для {owner}. Запускайте от него "
+        f"(в systemd — User={owner}): sudo -u {owner} python3 mesh_daemon.py"
+    )
 
 
 # ---------- сроки токенов ----------
@@ -932,6 +995,15 @@ async def main() -> None:
                 reason, HTTP_PORT, HTTP_PORT,
             )
     _write_lock_note()
+    run_as = _run_as_warning()
+    if run_as:
+        log.warning(run_as)
+    for problem in _startup_problems + _file_access_problems():
+        log.error(
+            "Проблема с правами: %s. Если файлы создал root — верните владельца пользователю "
+            "демона: sudo chown -R %s: %s",
+            problem, _current_user(), CACHE_DIR.parent if CACHE_DIR.is_absolute() else Path.cwd(),
+        )
     write_problem = _session_write_problem()
     if write_problem:
         log.warning(

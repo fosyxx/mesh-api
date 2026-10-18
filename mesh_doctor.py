@@ -967,6 +967,63 @@ def check_packages(doc: Doctor) -> None:
             doc.info(f"{var}={os.environ[var]}")
 
 
+def ownership_warning(
+    euid: int | None = None, owner_uid: int | None = None, home: str | None = None
+) -> tuple[str, str, str] | None:
+    """(заголовок, пояснение, подсказка), если запуск от root, а проект принадлежит другому пользователю."""
+    try:
+        import pwd
+
+        euid = os.geteuid() if euid is None else euid
+        owner_uid = Path(__file__).resolve().parent.stat().st_uid if owner_uid is None else owner_uid
+    except (ImportError, AttributeError, OSError):
+        return None
+    if euid != 0 or owner_uid == 0:
+        return None
+    try:
+        owner = pwd.getpwuid(owner_uid).pw_name
+    except KeyError:
+        owner = str(owner_uid)
+    home = home or os.path.expanduser("~")
+    return (
+        f"Запущено от root, а проект принадлежит пользователю {owner}",
+        f"здесь HOME={home}, поэтому файл сессии ищется в {home}/.mesh_session.json, а демон "
+        f"(от {owner}) использует домашний каталог {owner}; файлы, созданные от root (кэш, лог, "
+        f"сессия), потом станут недоступны для {owner}",
+        f"запускайте от того же пользователя, что и демон: sudo -u {owner} python3 mesh_doctor.py "
+        f"(а mesh_client.py и mesh_daemon.py — python из вашего venv)",
+    )
+
+
+def other_session_files(
+    current: Path, bases: tuple[Path, ...] = (Path("/home"), Path("/root"))
+) -> list[Path]:
+    """Файлы сессии других пользователей (видны только то, что доступно для чтения каталога)."""
+    found: list[Path] = []
+    for base in bases:
+        try:
+            homes = [base] if base.name == "root" else sorted(d for d in base.iterdir() if d.is_dir())
+        except OSError:
+            continue
+        for home in homes:
+            candidate = home / ".mesh_session.json"
+            try:
+                if candidate.exists() and candidate != current:
+                    found.append(candidate)
+            except OSError:
+                pass
+    return found
+
+
+def check_user(doc: Doctor) -> None:
+    """Раздел появляется, только если есть что сказать: запуск от root в чужом проекте."""
+    warning = ownership_warning()
+    if warning is None:
+        return
+    doc.section("Пользователь и права")
+    doc.warn(*warning)
+
+
 def session_write_problem(session: Path) -> str | None:
     """Почему обновлённые токены не удастся записать в файл сессии (None — всё в порядке)."""
     try:
@@ -1096,7 +1153,17 @@ def check_config(
         except ValueError as exc:
             doc.warn(f"Файл сессии {session} повреждён", str(exc), f"rm {session} и войдите заново")
     else:
-        doc.info(f"Файл сессии {session} отсутствует (это нормально, если есть env-переменные)")
+        others = other_session_files(session)
+        if others:
+            doc.warn(
+                f"Файл сессии {session} не найден, но есть у другого пользователя",
+                ", ".join(str(path) for path in others),
+                "вы запустили доктор не от того пользователя, под которым работает демон: "
+                "запустите от него (sudo -u <имя> python3 mesh_doctor.py) или укажите файл: "
+                "MESH_SESSION_FILE=<путь из списка выше>",
+            )
+        else:
+            doc.info(f"Файл сессии {session} отсутствует (это нормально, если есть env-переменные)")
     write_problem = session_write_problem(session)
     if write_problem:
         doc.warn(
@@ -1979,6 +2046,7 @@ def main(argv: list[str] | None = None) -> int:
 
     check_python(doc)
     check_packages(doc)
+    check_user(doc)
     proxy = check_config(
         doc, token, token_source, env_file, env_values, refresh, refresh_source,
         token_raw=token_raw, refresh_raw=refresh_raw, choice=choice,

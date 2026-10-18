@@ -96,11 +96,18 @@ python3 mesh_doctor.py --skip-network
 старый refresh сервер отклоняет кодом **`403 token_revoked`** (а не 401) — клиент это учитывает.
 Библиотека `mosdiary` при QR-входе вообще не завершит вход без refresh-токена
 (`LoginTokenMissingException`), так что после успешного `qr-login` он лежит в файле сессии.
-Проверить, что он у вас есть (команда печатает только длины):
+Проверить, что он у вас есть, и увидеть сроки обоих токенов (секреты не печатаются):
 
 ```bash
-python3 -c 'import json,os;d=json.load(open(os.path.expanduser("~/.mesh_session.json")));print({k:(str(len(v))+" симв." if isinstance(v,str) and v else v) for k,v in d.items()})'
+python3 mesh_doctor.py --skip-network       # «Токен найден…», «Refresh-токен найден…», сроки
 ```
+
+> **Запускайте от того же пользователя, что и демон** (в systemd-юните — `User=botuser`). У root
+> другой `HOME` (`/root`), поэтому «свой» файл сессии `~/.mesh_session.json` у него другой, чем у
+> `botuser`. Доктор подскажет, если сессия нашлась у другого пользователя. Из-под root:
+> `sudo -u botuser python3 mesh_doctor.py --skip-network` (для `mesh_client.py` и
+> `mesh_daemon.py` — `python` из вашего venv), либо укажите файл явно:
+> `MESH_SESSION_FILE=/home/botuser/.mesh_session.json`.
 
 Демон показывает реальные сроки сам: в логе при старте и после каждого обновления
 
@@ -224,6 +231,8 @@ python3 mesh_doctor.py
 | API на порту не отвечает | `PORT` из окружения перебивал `MESH_PORT` | задать `MESH_PORT` (исправлено в коде) |
 | `Порт 8000 занят …` (и 8080 тоже) | порт занят другим сервисом | демон сам берёт запасной порт; закрепить — см. «Порт занят» ниже |
 | `Демон МЭШ уже запущен (pid N …)` | прежний запуск ещё работает | `kill N` или `sudo systemctl stop mesh` |
+| `FileNotFoundError: '/root/.mesh_session.json'`, «Файл сессии … не найден, но есть у другого пользователя» | команда запущена от root, а сессия лежит в домашнем каталоге `botuser` | запускать от того же пользователя, что и демон: `sudo -u botuser …`, или `MESH_SESSION_FILE=/home/botuser/.mesh_session.json` |
+| `PermissionError: … mesh.log`, «нет прав на запись в каталог кэша» | файлы в проекте создал root (демон/доктор запускали от root) | `sudo chown -R botuser: /путь/к/проекту`; дальше запускать от `botuser` |
 
 ### Токен отклонён, хотя только что скопирован
 
@@ -454,7 +463,8 @@ curl -sS -o /dev/null -w 'HTTP %{http_code}\n' \
 ## systemd
 
 ```ini
-# /etc/systemd/system/mesh.service
+# /etc/systemd/system/mesh.service — подставьте свои пути и пользователя
+# (каталог проекта: `pwd` внутри mesh-parser; python: `which python` в активированном venv)
 [Unit]
 Description=МЭШ daemon
 After=network-online.target
@@ -462,9 +472,11 @@ After=network-online.target
 [Service]
 Type=simple
 User=botuser
-WorkingDirectory=/home/botuser/apps/mybot
-EnvironmentFile=/home/botuser/apps/mybot/.env
-ExecStart=/home/botuser/apps/mybot/.venv/bin/python /home/botuser/apps/mybot/mesh_daemon.py
+WorkingDirectory=/home/botuser/apps/mybot/mesh-parser
+EnvironmentFile=/home/botuser/apps/mybot/mesh-parser/.env
+# файл сессии — явно, чтобы он не зависел от HOME (qr-login выполняйте от того же пользователя)
+Environment=MESH_SESSION_FILE=/home/botuser/.mesh_session.json
+ExecStart=/home/botuser/apps/mybot/venv/bin/python /home/botuser/apps/mybot/mesh-parser/mesh_daemon.py
 Restart=always
 RestartSec=30
 
