@@ -41,7 +41,7 @@ from typing import Any
 
 # --- константы -------------------------------------------------------------
 
-HOSTS = ("school.mos.ru", "login.mos.ru", "www.mos.ru")
+HOSTS = ("school.mos.ru", "login.mos.ru", "www.mos.ru", "ya.ru")
 API_URL = "https://school.mos.ru/api/family/web/v1/profile"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -489,6 +489,10 @@ def check_dns(doc: Doctor) -> dict[str, list[str]]:
 
 def check_tcp(doc: Doctor, resolved: dict[str, list[str]]) -> None:
     doc.section("TCP-соединение (порт 443)")
+    doc.info(
+        "ya.ru — контрольный зонд: если он доступен, а school.mos.ru нет, "
+        "то блокировка адресная (mos.ru/хостер), а не общая блокировка RU-сегмента",
+    )
     for host in HOSTS:
         addrs = resolved.get(host) or []
         if not addrs:
