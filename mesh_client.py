@@ -150,6 +150,8 @@ _BEARER_RE = re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=\-]{8,}")
 _COOKIE_RE = re.compile(r"(?i)\b(aupd_(?:refresh_)?token\s*[=:]\s*)[^\s;,'\"]+")
 # urllib/yarl при кривом адресе прокси пишут в ошибку кусок пароля: «...as 'w'»
 _PORT_ERR_RE = re.compile(r"(Port could not be cast to integer value as )'[^']*'")
+# в подписанных ссылках на файлы токен лежит в query-части: «https://хост/путь?sig=…» → «…?…»
+_URL_QUERY_RE = re.compile(r"(https?://[^\s?'\"<>]+)\?[^\s'\"<>]+")
 _PROXY_ENV_VARS = (
     "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy",
 )
@@ -204,6 +206,7 @@ def scrub_secrets(text: Any) -> str:
     text = _BEARER_RE.sub(r"\1***", text)
     text = _COOKIE_RE.sub(r"\1***", text)
     text = _PORT_ERR_RE.sub(r"\1'***'", text)
+    text = _URL_QUERY_RE.sub(r"\1?…", text)
     return text
 
 
@@ -976,7 +979,50 @@ class MeshClient:
         hw: list[Homework] = await self._call(
             lambda: self._client.get_homework(from_date, to_date)
         )
-        return to_dict(hw) if as_dict else hw
+        if not as_dict:
+            return hw
+        from mesh_attachments import normalize_homework
+
+        # записи в виде, который ждёт бот: attachments — список URL (+ attachments_meta/raw,
+        # homework_id); данные МЭШ при этом не теряются
+        return normalize_homework(to_dict(hw))
+
+    async def download_homework_attachments(
+        self,
+        homework: Any,
+        save_dir: str | os.PathLike = "./attachments",
+        policy: Any = None,
+    ) -> list[dict]:
+        """Скачать вложения ДЗ в {save_dir}/{предмет}/{дата}/{файл}.
+
+        Возвращает [{"subject": ..., "date": ..., "homework_id": ..., "files": [путь, ...]}] для
+        ДЗ, у которых есть файлы на диске. Уже скачанные файлы повторно не запрашиваются; качает
+        по одному, с паузами и лимитами (см. mesh_attachments). `homework` — список записей из
+        homework.json (или одна запись, или модели mosdiary).
+        """
+        import mesh_attachments as attachments
+
+        items = to_dict(homework)
+        if isinstance(items, dict):
+            items = [items]
+        proxy = _proxy()
+        http_proxy = proxy if proxy and not _is_socks_proxy(proxy) else None  # socks — через коннектор
+
+        async def run() -> list[dict]:
+            return await attachments.download_homework_attachments(
+                self._client._ensure_session(),
+                items,
+                save_dir,
+                token=self.aupd_token,
+                proxy=http_proxy,
+                policy=policy,
+            )
+
+        try:
+            return await run()
+        except attachments.AuthExpired:  # 401 на запросе с токеном: обновляем пару и повторяем
+            await self.refresh()
+            return await run()
 
     # ---------- marks ----------
 
@@ -1064,6 +1110,9 @@ class SyncMeshClient:
 
     def get_lessons(self, *a, **kw):
         return self._run(self._client.get_lessons(*a, **kw))
+
+    def download_homework_attachments(self, *a, **kw):
+        return self._run(self._client.download_homework_attachments(*a, **kw))
 
     def get_schedule_events(self, *a, **kw):
         return self._run(self._client.get_schedule_events(*a, **kw))
@@ -1172,6 +1221,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--days", type=int, default=14)
     p.add_argument("--from", dest="from_date")
     p.add_argument("--to", dest="to_date")
+
+    p = sub.add_parser(
+        "attachments", parents=[common],
+        help="вложения ДЗ: скачать в attachments/{предмет}/{дата}/ (аккуратно, с паузами)",
+    )
+    p.add_argument("--days", type=int, default=14)
+    p.add_argument("--dir", default="./attachments", help="куда сохранять (по умолчанию ./attachments)")
+    p.add_argument("--dry-run", action="store_true", help="только показать, что скачается (без загрузки)")
+    p.add_argument(
+        "--shape", action="store_true",
+        help="показать структуру вложений (имена полей и обезличенные адреса, без значений)",
+    )
 
     p = sub.add_parser("marks", parents=[common], help="оценки по предметам")
 
@@ -1285,6 +1346,16 @@ async def _run_cli(args: argparse.Namespace) -> Any:
                 )
             else:
                 result = await client.get_homework(days=args.days)
+        elif cmd == "attachments":
+            import mesh_attachments as attachments
+
+            homework = await client.get_homework(days=args.days)
+            if args.shape:
+                result = {"структура_вложений": attachments.describe_shape(homework)}
+            elif args.dry_run:
+                result = attachments.plan_downloads(homework, args.dir)
+            else:
+                result = await client.download_homework_attachments(homework, save_dir=args.dir)
         elif cmd == "marks":
             result = await client.get_marks()
         elif cmd == "date-marks":

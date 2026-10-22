@@ -23,6 +23,7 @@
    11. Если задан MESH_PROXY: работает ли прокси (логин/пароль, CONNECT на 443)
        и достаёт ли он до МЭШ — теми же способами, что и демон (aiohttp, curl)
    12. Порт HTTP API демона: свободен ли он, кто его занял, какой порт свободен
+   13. Вложения ДЗ: каталог, права, место на диске, пауза после 429/403
 
 Отчёт можно публиковать: токены, логины/пароли прокси и тела ответов не
 печатаются (весь вывод проходит через scrub()).
@@ -1647,6 +1648,56 @@ def check_port(doc: Doctor) -> None:
         )
 
 
+def check_attachments(doc: Doctor) -> None:
+    """Вложения ДЗ: куда сохраняются, хватает ли прав и места, нет ли паузы. Только локально."""
+    if (os.getenv("MESH_ATTACHMENTS") or "1").strip().lower() in {"0", "false", "no", "off"}:
+        return  # отключено — раздел не нужен
+    base = os.getenv("MESH_BOT_DIR") or os.getenv("MESH_CACHE_DIR") or "./mesh_cache"
+    directory = Path(os.getenv("MESH_ATTACH_DIR") or Path(base) / "attachments")
+    doc.section("Вложения ДЗ")
+    doc.info(f"Каталог вложений: {directory}", "структура: <каталог>/{предмет}/{дата}/{файл}")
+    probe = directory
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    if not os.access(probe, os.W_OK | os.X_OK):
+        doc.warn(
+            f"Нет прав на запись в {probe}",
+            "вложения не смогут сохраниться",
+            "верните владельца пользователю демона: sudo chown -R <пользователь>: <каталог> "
+            "или задайте MESH_ATTACH_DIR / отключите MESH_ATTACHMENTS=0",
+        )
+    else:
+        try:
+            free_mb = shutil.disk_usage(probe).free // (1024 * 1024)
+            if free_mb < 200:
+                doc.warn(f"На диске мало места: {free_mb} МБ", "вложения могут не поместиться")
+            else:
+                doc.ok(f"Каталог доступен для записи, свободно {free_mb} МБ")
+        except OSError:
+            pass
+    try:
+        index = json.loads((directory / ".attachments_index.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        doc.info("Индекс вложений пока пуст (ничего ещё не скачивалось)")
+        return
+    files, failing = len(index.get("files") or {}), len(index.get("failures") or {})
+    doc.info(f"Скачано файлов: {files}; с неудачными попытками: {failing}")
+    until = index.get("cooldown_until")
+    try:
+        from datetime import datetime, timezone
+
+        active = until and datetime.fromisoformat(until) > datetime.now(timezone.utc)
+    except ValueError:
+        active = False
+    if active:
+        doc.warn(
+            f"Загрузка вложений на паузе до {until}",
+            index.get("cooldown_reason") or "",
+            "пауза включается при 429/403/странице защиты: сервер просил не торопиться — "
+            "проверьте токен (python3 mesh_doctor.py) и не обходите паузу",
+        )
+
+
 def check_dns(doc: Doctor) -> dict[str, list[str]]:
     doc.section("DNS")
     resolved: dict[str, list[str]] = {}
@@ -2053,6 +2104,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     check_port(doc)
+    check_attachments(doc)
 
     proxy_ok = False
     if not args.skip_network:

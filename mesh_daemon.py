@@ -23,6 +23,8 @@
     MESH_PORT                  — порт HTTP API (по умолчанию 8000)
     MESH_BIND_HOST             — адрес прослушивания (по умолчанию 0.0.0.0)
     MESH_HTTP                  — 0: не поднимать HTTP API (данные только в файлах кэша)
+    MESH_ATTACHMENTS           — 0: не скачивать вложения ДЗ (по умолчанию скачиваются)
+    MESH_ATTACH_DIR            — куда класть вложения (по умолчанию <папка бота или кэша>/attachments)
     MESH_PORT_STRICT           — 1: при занятом порте не искать запасной, а завершиться
     MESH_TOKEN_WARN_DAYS       — за сколько дней предупреждать о конце refresh-токена (по умолчанию 3)
     MESH_TZ                    — часовой пояс расписания (по умолчанию Europe/Moscow)
@@ -53,6 +55,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+from mesh_attachments import attachments_status
 from mesh_client import (
     MeshClient,
     env_tokens,
@@ -69,9 +72,20 @@ load_dotenv()  # общий загрузчик из mesh_client: тот же .en
 # ---------- конфиг ----------
 CACHE_DIR = Path(os.getenv("MESH_CACHE_DIR", "./mesh_cache"))
 BOT_DIR = os.getenv("MESH_BOT_DIR")  # папка бота для копирования кэша
+_bot_dir_error: OSError | None = None
 if BOT_DIR:
     BOT_DIR = Path(BOT_DIR)
-    BOT_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        BOT_DIR.mkdir(parents=True, exist_ok=True)
+    except OSError as _exc:  # не роняем демон: объясним в main()
+        _bot_dir_error = _exc
+# Вложения ДЗ: homework.json и attachments/ лежат рядом — там, откуда их читает бот
+ATTACH_ENABLED = (os.getenv("MESH_ATTACHMENTS", "1") or "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+ATTACH_DIR = Path(os.getenv("MESH_ATTACH_DIR") or ((BOT_DIR or CACHE_DIR) / "attachments"))
+# в разовом режиме (MESH_ONCE=1) вложения докачиваются синхронно, но не дольше этого времени
+ATTACH_RUN_LIMIT_SEC = float(os.getenv("MESH_ATTACH_RUN_LIMIT_SEC") or 600)
 LOG_FILE = os.getenv("MESH_LOG_FILE", "./mesh.log")
 # MESH_PORT имеет приоритет над общим PORT (в PORT часто прописывают порт
 # самого приложения/бота — из-за этого демон молча уезжал на чужой порт)
@@ -169,6 +183,8 @@ def _session_tokens() -> tuple[str | None, str | None]:
 # Проблемы с правами не должны ронять демон сырым traceback на импорте (типичный случай: файлы
 # кэша и лога создал root, а работать должен другой пользователь) — запоминаем и объясняем в main().
 _startup_problems: list[str] = []
+if _bot_dir_error is not None:
+    _startup_problems.append(f"папка бота {BOT_DIR}: {_bot_dir_error}")
 try:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
 except OSError as _exc:
@@ -223,14 +239,29 @@ def _save_meta() -> None:
         log.warning("Не удалось записать meta.json: %s", e)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Запись через временный файл + os.replace: бот, читающий файл в этот момент, увидит либо
+    старую версию, либо новую целиком — но не недописанный JSON."""
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _save_cache(name: str, data: Any) -> None:
     path = CACHE_DIR / name
     text = json.dumps(data, ensure_ascii=False, indent=2)
-    path.write_text(text, encoding="utf-8")
+    _atomic_write_text(path, text)
     log.info("Кэш обновлён: %s (%s)", name, path)
     if BOT_DIR:
         try:
-            (BOT_DIR / name).write_text(text, encoding="utf-8")
+            _atomic_write_text(BOT_DIR / name, text)
             log.info("Кэш скопирован в папку бота: %s", BOT_DIR / name)
         except Exception as e:
             log.warning("Не удалось скопировать кэш в папку бота: %s", e)
@@ -620,6 +651,7 @@ async def job_homework() -> None:
         _last["homework"] = _now()
         _save_meta()
         log.info("ДЗ обновлено: %d записей", len(data) if isinstance(data, list) else 0)
+        _kick_attachments(data)  # вложения — фоном: список ДЗ уже у бота, ждать файлы он не должен
 
 
 async def job_lessons() -> None:
@@ -670,6 +702,64 @@ async def _maybe_run(name: str, coro, last_key: str, condition: bool) -> None:
         log.error("Задача %s завершилась с ошибкой: %s%s", name, e, f" — {hint}" if hint else "")
         if _is_auth_error(e):
             _block_after_auth_error()
+
+
+# ---------- вложения ДЗ ----------
+_attach_lock = asyncio.Lock()
+_attach_task: asyncio.Task | None = None
+_attach_state: dict[str, Any] = {"last_run": None, "last_error": None}
+
+
+def _has_attachments(data: Any) -> bool:
+    return isinstance(data, list) and any(
+        isinstance(item, dict) and item.get("attachments") for item in data
+    )
+
+
+async def _attachments_job(data: Any, forced: bool) -> None:
+    """Скачать вложения: незаметно (паузы и лимиты внутри) и без последствий для основного цикла."""
+    async with _attach_lock:
+        try:
+            if not forced and not (ACTIVE_START <= _now().hour < ACTIVE_END):
+                log.debug("Вложения: вне активных часов — отложено до следующего обновления")
+                return
+            if await _auth_unblocked() is False:
+                return  # токен не принят — не стучимся лишний раз
+            client = await _get_client()
+            await client.download_homework_attachments(data, save_dir=ATTACH_DIR)
+            _attach_state.update(last_run=_now().isoformat(), last_error=None)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 — вложения не должны ломать работу демона
+            hint = error_hint(exc)
+            _attach_state["last_error"] = f"{type(exc).__name__}: {exc}"[:200]
+            log.warning("Вложения: не скачаны: %s%s", exc, f" — {hint}" if hint else "")
+            if _is_auth_error(exc):
+                _block_after_auth_error()
+
+
+def _kick_attachments(data: Any) -> None:
+    """Запустить скачивание вложений фоновой задачей (если их нет или уже идёт загрузка — ничего)."""
+    global _attach_task
+    if not ATTACH_ENABLED or not _has_attachments(data):
+        return
+    if _attach_task is not None and not _attach_task.done():
+        return
+    _attach_task = asyncio.create_task(_attachments_job(data, forced=RUN_ONCE))
+
+
+async def _finish_attachments() -> None:
+    """Разовый режим: дождаться фоновой загрузки вложений (не дольше ATTACH_RUN_LIMIT_SEC)."""
+    task = _attach_task
+    if task is None or task.done():
+        return
+    try:
+        await asyncio.wait_for(task, timeout=ATTACH_RUN_LIMIT_SEC)
+    except asyncio.TimeoutError:
+        log.warning(
+            "Вложения: не уложились в %d с — остальное будет докачано при следующем запуске",
+            ATTACH_RUN_LIMIT_SEC,
+        )
 
 
 # ---------- планировщик ----------
@@ -736,6 +826,12 @@ async def status() -> dict[str, Any]:
         "cache_dir": str(CACHE_DIR),
         "http_port": HTTP_PORT,
         "tokens": _tokens_status(),
+        "attachments": {
+            "enabled": ATTACH_ENABLED,
+            **(attachments_status(ATTACH_DIR) if ATTACH_ENABLED else {}),
+            "last_run": _attach_state["last_run"],
+            "last_error": _attach_state["last_error"],
+        },
         # не None — токен не принят, запросы к МЭШ приостановлены до этого времени
         "auth_blocked_until": (
             _auth_block["until"].isoformat() if _auth_block["until"] else None
@@ -1040,6 +1136,7 @@ async def main() -> None:
     await _initial_sync()
 
     if RUN_ONCE:
+        await _finish_attachments()
         log.info("Режим MESH_ONCE=1: разовая синхронизация выполнена, выхожу")
         if server is not None and server_task is not None:
             server.should_exit = True

@@ -6,3 +6,5 @@ venv/
 mesh.log
 mesh_cache/
 *.json.bak
+attachments/
+*.part
