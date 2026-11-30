@@ -23,3 +23,18 @@ marks.json
 date_marks.json
 meta.json
 worker_status.json
+
+# Additional private runtime state (including the systemd example)
+session.json
+session.*.json
+.mesh_session*
+secret-key-used
+secret.key
+accounts.key
+connections/
+school/
+state/
+logs/
+.attachments_index.json
+*.pem
+*.key
