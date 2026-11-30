@@ -1,0 +1,24 @@
+[Unit]
+Description=Mesh parser (AMA data component)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mesh-parser
+Group=mesh-parser
+WorkingDirectory=/opt/mesh-parser
+EnvironmentFile=/etc/mesh-parser/mesh-parser.env
+ExecStart=/opt/mesh-parser/.venv/bin/python /opt/mesh-parser/mesh_daemon.py
+Restart=on-failure
+RestartSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StateDirectory=mesh-parser
+ReadWritePaths=/var/lib/mesh-parser
+
+[Install]
+WantedBy=multi-user.target
