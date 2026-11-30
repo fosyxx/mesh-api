@@ -7,4 +7,4 @@ uvicorn>=0.27
 cryptography>=42
 qrcode>=7.4
 # Назначенные прокси аккаунтов могут использовать SOCKS5.
-aiohttp-socks>=0.8
+aiohttp-socks>=0.12.0
