@@ -3,7 +3,7 @@ mosdiary>=0.3.2
 pydantic>=2.0
 aiohttp>=3.9
 fastapi>=0.110
-uvicorn>=0.27
+uvicorn>=0.54.0
 cryptography>=42
 qrcode>=7.4
 # Назначенные прокси аккаунтов могут использовать SOCKS5.
