@@ -1,6 +1,6 @@
 # Требуется Python 3.11+ (mosdiary использует StrEnum)
 mosdiary>=0.3.2
-pydantic>=2.0
+pydantic>=2.14.4
 aiohttp>=3.9
 fastapi>=0.110
 uvicorn>=0.27
